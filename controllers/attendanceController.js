@@ -1,9 +1,11 @@
-const { Attendance, Member, MemberType, Reservation, Salon, User } = require('../models');
+const { Transaction } = require('sequelize');
+const { sequelize, Attendance, Member, MemberType, Reservation, Salon, User } = require('../models');
 const { withStudioWhere, getAuthenticatedStudioId } = require('../middleware/tenantContext');
 const {
   resolveAttendanceInstructor,
 } = require('../services/attendanceInstructorService');
 const packageNotificationService = require('../services/packageNotificationService');
+const { createNoShow, createDeductedAttendance } = require('../services/noShowAttendanceService');
 
 function getAssignedSalonIds(req) {
   const ids = req && req.user && Array.isArray(req.user.assignedSalonIds) ? req.user.assignedSalonIds : [];
@@ -107,6 +109,13 @@ exports.addAttendance = async (req, res) => {
     const { memberId, salonId, date } = req.body;
     const studioId = getAuthenticatedStudioId(req);
 
+    if (req.body.kind === 'no_show') {
+      const attendance = await createNoShow(req, memberId);
+      return res.status(201).json(attendance);
+    }
+    if (req.body.kind !== undefined && req.body.kind !== 'completed') {
+      return res.status(400).json({ error: 'Invalid attendance kind' });
+    }
     if (!memberId || !salonId || !date) {
       return res.status(400).json({ error: 'Missing required fields' });
     }
@@ -168,10 +177,7 @@ exports.addAttendance = async (req, res) => {
       return res.status(201).json(attendance);
     } else {
       // Normal: require remainingLessons > 0, decrement as before
-      if (Number(member.remainingLessons) <= 0) {
-        return res.status(400).json({ error: 'No remaining lessons' });
-      }
-      const attendance = await Attendance.create({
+      const attendance = await createDeductedAttendance({
         memberId,
         salonId,
         date: attendanceDateTime,
@@ -179,8 +185,6 @@ exports.addAttendance = async (req, res) => {
         instructorId,
         studioId,
       });
-      member.remainingLessons = Number(member.remainingLessons) - 1;
-      await member.save();
       // Notification: remaining-lessons threshold (2/0) after successful attendance.
       try {
         await packageNotificationService.checkRemainingLessonsThreshold(memberId, { studioId });
@@ -190,7 +194,7 @@ exports.addAttendance = async (req, res) => {
       return res.status(201).json(attendance);
     }
   } catch (err) {
-    res.status(400).json({ error: err.message });
+    res.status(err.status || 400).json({ error: err.message });
   }
 };
 
@@ -201,15 +205,23 @@ exports.updateAttendance = async (req, res) => {
     if (!attendance) {
       return res.sendStatus(404);
     }
-
     const { date, salonId, memberId, instructorId } = req.body;
 
+    if (attendance.kind === 'no_show') {
+      if (instructorSalonForbidden(req, [attendance.salonId])) {
+        return res.status(403).json({ error: 'Forbidden: not assigned to salon' });
+      }
+      return res.status(400).json({ error: 'No-show records cannot be edited; delete and recreate instead' });
+    }
     if (!salonId) {
       return res.status(400).json({ error: 'Missing required fields' });
     }
 
     if (instructorSalonForbidden(req, [attendance.salonId, salonId])) {
       return res.status(403).json({ error: 'Forbidden: not assigned to salon' });
+    }
+    if (req.body.kind !== undefined && req.body.kind !== attendance.kind) {
+      return res.status(400).json({ error: 'Attendance kind cannot be changed' });
     }
 
     const salon = await Salon.findOne({ where: withStudioWhere(req, { id: salonId }) });
@@ -295,35 +307,26 @@ exports.updateAttendance = async (req, res) => {
 
 exports.deleteAttendance = async (req, res) => {
   try {
-    const attendance = await Attendance.findOne({ where: withStudioWhere(req, { id: req.params.id }) });
-    if (!attendance) {
-      return res.sendStatus(404);
-    }
-
-    if (instructorSalonForbidden(req, [attendance.salonId])) {
-      return res.status(403).json({ error: 'Forbidden: not assigned to salon' });
-    }
-
-    const member = await Member.findOne({ where: withStudioWhere(req, { id: attendance.memberId }) });
-    if (member) {
-      // Load MemberType for card-based logic
-      const memberType = await MemberType.findOne({ where: withStudioWhere(req, { id: member.memberTypeId }) });
-      if (memberType && memberType.isCardBased) {
-        // Card-based: just delete attendance, do not increment remainingLessons
-        await attendance.destroy();
-        return res.sendStatus(204);
-      } else {
-        // Normal: increment remainingLessons as before
-        member.remainingLessons = Number(member.remainingLessons) + 1;
-        await member.save();
-        await attendance.destroy();
-        return res.sendStatus(204);
+    await sequelize.transaction({ type: Transaction.TYPES.IMMEDIATE }, async (transaction) => {
+      const attendance = await Attendance.findOne({ where: withStudioWhere(req, { id: req.params.id }), transaction });
+      if (!attendance) throw Object.assign(new Error('Attendance not found'), { status: 404 });
+      if (instructorSalonForbidden(req, [attendance.salonId])) {
+        throw Object.assign(new Error('Forbidden: not assigned to salon'), { status: 403 });
       }
-    }
-    // If no member found, just delete attendance
-    await attendance.destroy();
-    res.sendStatus(204);
+      const member = await Member.findOne({ where: withStudioWhere(req, { id: attendance.memberId }), transaction });
+      if (!member && attendance.kind === 'no_show') {
+        throw Object.assign(new Error('Cannot restore lesson: member not found'), { status: 409 });
+      }
+      if (member) {
+        const memberType = await MemberType.findOne({ where: withStudioWhere(req, { id: member.memberTypeId }), transaction });
+        if (attendance.kind === 'no_show' || !memberType || !memberType.isCardBased) {
+          await Member.increment('remainingLessons', { by: 1, where: withStudioWhere(req, { id: member.id }), transaction });
+        }
+      }
+      await attendance.destroy({ transaction });
+    });
+    return res.sendStatus(204);
   } catch (err) {
-    res.status(400).json({ error: err.message });
+    res.status(err.status || 400).json({ error: err.message });
   }
 };

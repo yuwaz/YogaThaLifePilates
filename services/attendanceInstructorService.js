@@ -1,24 +1,16 @@
 const { User } = require('../models');
-const { getStudioOwnerUserId } = require('./studioOwnerService');
 
-// Teaching-capable = role 'instructor' OR the Studio's stable owner admin (never later admins).
-// Mirrors the eligibility rule used for member.assignedInstructorId and /settings/users/instructors.
+const TEACHING_ROLES = ['instructor', 'admin'];
+
 async function findTeachingCapableUser(studioId, userId) {
   if (!Number.isInteger(Number(userId)) || Number(userId) <= 0) return null;
   const parsedId = Number(userId);
 
   const user = await User.findOne({
-    where: { id: parsedId, studioId },
+    where: { id: parsedId, studioId, role: TEACHING_ROLES },
     attributes: ['id', 'username', 'role'],
   });
-  if (!user) return null;
-  if (user.role === 'instructor') return user;
-
-  if (user.role === 'admin') {
-    const ownerUserId = await getStudioOwnerUserId(studioId);
-    if (ownerUserId !== null && ownerUserId === parsedId) return user;
-  }
-  return null;
+  return user;
 }
 
 // Resolves who actually taught the class for an attendance write.
@@ -52,6 +44,7 @@ async function resolveAttendanceInstructor({ req, studioId, requestedInstructorI
 }
 
 module.exports = {
+  TEACHING_ROLES,
   findTeachingCapableUser,
   resolveAttendanceInstructor,
 };

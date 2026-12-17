@@ -6,30 +6,44 @@ exports.deleteAssignedLessonPackage = async (req, res) => {
 
   const assignment = await MemberLessonPackage.findOne({
     where: withStudioWhere(req, { id: assignedPackageId, memberId: member.id }),
-    include: [{ model: LessonPackage, attributes: ['lessonCount', 'price'] }]
   });
   if (!assignment) return res.sendStatus(404);
-  // Reverse the PERSISTED assignment price (finalPrice, falling back to
-  // originalPrice for legacy rows), never the current catalog price — the
-  // catalog price may have changed since assignment and ignores discounts.
-  // lessonCount has no persisted counterpart, so it still comes from the
-  // catalog row when available.
-  const lessonCount = assignment.LessonPackage ? assignment.LessonPackage.lessonCount : null;
-  const price = assignment.finalPrice != null
-    ? Number(assignment.finalPrice)
-    : (assignment.originalPrice != null ? Number(assignment.originalPrice) : null);
-  if (lessonCount != null) {
-    member.remainingLessons = Math.max(0, Number(member.remainingLessons) - Number(lessonCount));
+  try {
+    await sequelize.transaction({ type: 'IMMEDIATE' }, async (transaction) => {
+      const currentMember = await Member.findOne({ where: withStudioWhere(req, { id: member.id }), transaction });
+      if (!currentMember) throw Object.assign(new Error('Member not found'), { status: 404 });
+      const currentAssignment = await MemberLessonPackage.findOne({
+        where: withStudioWhere(req, { id: assignment.id, memberId: currentMember.id }),
+        include: [{ model: LessonPackage, attributes: ['lessonCount', 'price'] }],
+        transaction,
+      });
+      if (!currentAssignment) throw Object.assign(new Error('Assigned package already deleted'), { status: 409 });
+      // Pricing belongs to the assignment; lesson count comes from the catalog.
+      const lessonCount = currentAssignment.LessonPackage ? currentAssignment.LessonPackage.lessonCount : null;
+      const price = currentAssignment.finalPrice != null
+        ? Number(currentAssignment.finalPrice)
+        : (currentAssignment.originalPrice != null ? Number(currentAssignment.originalPrice) : null);
+      const count = lessonCount != null ? Number(lessonCount) : null;
+      if (count != null && !Number.isFinite(count)) throw Object.assign(new Error('Invalid lesson count'), { status: 400 });
+      const deleted = await MemberLessonPackage.destroy({
+        where: withStudioWhere(req, { id: currentAssignment.id, memberId: currentMember.id }), transaction,
+      });
+      if (deleted !== 1) throw Object.assign(new Error('Assigned package already deleted'), { status: 409 });
+      if (count != null) {
+        const [updated] = await Member.update(
+          { remainingLessons: sequelize.literal(`MAX(0, COALESCE("remainingLessons", 0) - ${count})`) },
+          { where: withStudioWhere(req, { id: currentMember.id }), transaction }
+        );
+        if (updated !== 1) throw new Error('Member not found');
+      }
+      if (price != null) {
+        await applyMemberDebtDelta(req, currentMember.id, -price, transaction);
+      }
+    });
+  } catch (err) {
+    if (err.status) return res.status(err.status).json({ error: err.message });
+    throw err;
   }
-  // No zero clamp: member credit (negative balance) must survive package
-  // deletion; balances are never silently clamped.
-  if (price != null) {
-    member.totalDebt = Number(member.totalDebt) - price;
-  }
-  if (lessonCount != null || price != null) {
-    await member.save();
-  }
-  await assignment.destroy();
   res.sendStatus(204);
 };
 // Edit assigned lesson package pricing (originalPrice/discountType/discountValue).
@@ -100,22 +114,27 @@ exports.updateAssignedLessonPackage = async (req, res) => {
       discountValue: assignment.discountValue,
       finalPrice: assignment.finalPrice,
     };
-    const oldFinalPrice = Number(preImage.finalPrice != null ? preImage.finalPrice : preImage.originalPrice);
-
-    await sequelize.transaction(async (t) => {
+    let oldFinalPrice;
+    let memberTotalDebt;
+    await sequelize.transaction({ type: 'IMMEDIATE' }, async (t) => {
+      const currentMember = await Member.findOne({ where: withStudioWhere(req, { id: member.id }), transaction: t });
+      if (!currentMember) throw Object.assign(new Error('Member not found'), { status: 404 });
+      const currentAssignment = await MemberLessonPackage.findOne({
+        where: withStudioWhere(req, { id: assignment.id, memberId: currentMember.id }),
+        transaction: t,
+      });
+      if (!currentAssignment) throw Object.assign(new Error('Assigned package was modified concurrently; retry'), { status: 409 });
       // Optimistic concurrency: the UPDATE only applies when the persisted
       // pricing still matches the pre-transaction snapshot.
       const lockWhere = {
         id: assignment.id,
-        memberId: member.id,
-        studioId: assignment.studioId,
+        memberId: currentMember.id,
+        studioId: currentAssignment.studioId,
+        originalPrice: preImage.originalPrice,
+        discountType: preImage.discountType,
+        discountValue: preImage.discountValue,
         finalPrice: preImage.finalPrice,
       };
-      // discountType/discountValue may be null; include them in the lock only
-      // when non-null to keep the WHERE clause valid.
-      if (preImage.discountType != null) lockWhere.discountType = preImage.discountType;
-      if (preImage.discountValue != null) lockWhere.discountValue = preImage.discountValue;
-      if (preImage.originalPrice != null) lockWhere.originalPrice = preImage.originalPrice;
 
       const [matched] = await MemberLessonPackage.update(
         {
@@ -127,9 +146,10 @@ exports.updateAssignedLessonPackage = async (req, res) => {
         { where: lockWhere, transaction: t }
       );
       if (matched !== 1) throw { status: 409, message: 'Assigned package was modified concurrently; retry' };
-
-      member.totalDebt = Number(member.totalDebt) + (finalPrice - oldFinalPrice);
-      await member.save({ transaction: t });
+      oldFinalPrice = Number(currentAssignment.finalPrice != null ? currentAssignment.finalPrice : currentAssignment.originalPrice);
+      await applyMemberDebtDelta(req, currentMember.id, finalPrice - oldFinalPrice, t);
+      await currentMember.reload({ transaction: t });
+      memberTotalDebt = currentMember.totalDebt;
     });
 
     res.json({
@@ -140,7 +160,7 @@ exports.updateAssignedLessonPackage = async (req, res) => {
       discountValue: safeDiscountValue,
       finalPrice,
       oldFinalPrice,
-      memberTotalDebt: member.totalDebt,
+      memberTotalDebt,
     });
   } catch (err) {
     res.status(err.status || 400).json({ error: err.message || 'Failed to update assigned package' });
@@ -165,15 +185,17 @@ exports.restoreMember = async (req, res) => {
     return res.status(500).json({ message: 'Failed to reactivate member', error: err.message });
   }
 };
-const { sequelize, Member, MemberAccount, MemberAccountMembership, MemberMeasurement, MemberType, Salon, LessonPackage, Payment, PaymentMethod, Attendance, Reservation, MemberLessonPackage, User } = require('../models');
+const { sequelize, Member, MemberAccount, MemberAccountMembership, MemberMeasurement, MemberType, Salon, LessonPackage, Attendance, Reservation, MemberLessonPackage, User } = require('../models');
 const { Op } = require('sequelize');
 const { withStudioWhere, getAuthenticatedStudioId } = require('../middleware/tenantContext');
-const { getStudioOwnerUserId } = require('../services/studioOwnerService');
 const {
   resolveAttendanceInstructor,
+  findTeachingCapableUser,
 } = require('../services/attendanceInstructorService');
 const { linkSafeCrossStudioMembers } = require('../services/memberActivationService');
 const packageNotificationService = require('../services/packageNotificationService');
+const { createNoShow, createDeductedAttendance } = require('../services/noShowAttendanceService');
+const { createSignedPayment, applyMemberDebtDelta } = require('../services/paymentBalanceService');
 const { CLASSIFICATIONS, normalizePhone } = require('../utils/phoneNormalization');
 
 function getEligibleNormalizedPhone(phone) {
@@ -281,15 +303,7 @@ async function validateMemberRelations(req, { memberTypeId, assignedSalonIds, as
       if (!Number.isInteger(parsedInstructorId) || parsedInstructorId <= 0) {
         throw { status: 400, message: 'assignedInstructorId must be an integer or null' };
       }
-      // Teaching-capable = normal instructor OR the Studio's stable owner admin (never later admins).
-      const ownerUserId = await getStudioOwnerUserId(getAuthenticatedStudioId(req));
-      const isOwnerCandidate = ownerUserId !== null && ownerUserId === parsedInstructorId;
-      const instructor = await User.findOne({
-        where: withStudioWhere(req, {
-          id: parsedInstructorId,
-          ...(isOwnerCandidate ? {} : { role: 'instructor' }),
-        }),
-      });
+      const instructor = await findTeachingCapableUser(getAuthenticatedStudioId(req), parsedInstructorId);
       if (!instructor) {
         throw { status: 404, message: 'Not found' };
       }
@@ -655,24 +669,19 @@ exports.deleteMember = async (req, res) => {
       return res.status(403).json({ message: 'Only admin can deactivate members' });
     }
     const memberId = req.params.id;
-    const member = await Member.findOne({ where: withStudioWhere(req, { id: memberId }) });
-    if (!member) {
-      return res.status(404).json({ message: 'Member not found' });
-    }
-    // Business rule 1: Block on ANY nonzero balance — outstanding debt or
-    // unused member credit (negative balance) must be settled/refunded first.
-    if (Number(member.totalDebt) > 0) {
-      return res.status(400).json({ message: 'Borcu olan üye pasifleştirilemez. Lütfen önce borcu kapatın.' });
-    }
-    if (Number(member.totalDebt) < 0) {
-      return res.status(400).json({ message: 'Kredi bakiyesi olan üye pasifleştirilemez. Lütfen önce krediyi iade edin.' });
-    }
-    // Business rule 2: If member has remaining lessons, require confirmation
     const confirmResetLessons = req.body?.confirmResetLessons === true || req.query?.confirmResetLessons === 'true';
-    if (Number(member.remainingLessons) > 0 && !confirmResetLessons) {
-      return res.status(409).json({ message: 'Üyenin kalan dersi var. Pasifleştirilirse kalan dersler sıfırlanacak.' });
-    }
-    await sequelize.transaction(async (t) => {
+    await sequelize.transaction({ type: 'IMMEDIATE' }, async (t) => {
+      const member = await Member.findOne({ where: withStudioWhere(req, { id: memberId }), transaction: t });
+      if (!member) throw Object.assign(new Error('Member not found'), { status: 404 });
+      if (Number(member.totalDebt) > 0) {
+        throw Object.assign(new Error('Borcu olan üye pasifleştirilemez. Lütfen önce borcu kapatın.'), { status: 400 });
+      }
+      if (Number(member.totalDebt) < 0) {
+        throw Object.assign(new Error('Kredi bakiyesi olan üye pasifleştirilemez. Lütfen önce krediyi iade edin.'), { status: 400 });
+      }
+      if (Number(member.remainingLessons) > 0 && !confirmResetLessons) {
+        throw Object.assign(new Error('Üyenin kalan dersi var. Pasifleştirilirse kalan dersler sıfırlanacak.'), { status: 409 });
+      }
       // If confirmed, zero out remaining lessons
       if (Number(member.remainingLessons) > 0) {
         member.remainingLessons = 0;
@@ -690,6 +699,7 @@ exports.deleteMember = async (req, res) => {
     });
     return res.json({ message: 'Member deactivated successfully', memberId });
   } catch (err) {
+    if (err.status) return res.status(err.status).json({ message: err.message });
     return res.status(500).json({ message: 'Failed to deactivate member', error: err.message });
   }
 };
@@ -725,22 +735,28 @@ exports.addLessonPackage = async (req, res) => {
       if (finalPrice < 0) finalPrice = 0;
     }
 
-    // Debt logic: use finalPrice
-    const newDebt = Number(member.totalDebt) + finalPrice;
-    if (newDebt < 0) return res.status(400).json({ error: 'totalDebt cannot be negative' });
-    member.totalDebt = newDebt;
-    member.remainingLessons = Number(member.remainingLessons) + Number(lessonPackage.lessonCount);
-    await member.save();
-    // Insert assignment record with pricing fields
-    const assignment = await MemberLessonPackage.create({
-      memberId: member.id,
-      lessonPackageId: lessonPackage.id,
-      assignedAt: new Date(),
-      originalPrice,
-      discountType: safeDiscountType,
-      discountValue: safeDiscountValue,
-      finalPrice,
-      studioId: getAuthenticatedStudioId(req),
+    const assignment = await sequelize.transaction({ type: 'IMMEDIATE' }, async (transaction) => {
+      await member.reload({ transaction });
+      if (Number(member.totalDebt) + finalPrice < 0) {
+        throw new Error('totalDebt cannot be negative');
+      }
+      const [updated] = await Member.update(
+        { totalDebt: sequelize.literal(`COALESCE("totalDebt", 0) + ${sequelize.escape(finalPrice)}`) },
+        { where: withStudioWhere(req, { id: member.id }), transaction }
+      );
+      if (updated !== 1) throw new Error('Member not found');
+      await Member.increment('remainingLessons', { by: Number(lessonPackage.lessonCount), where: withStudioWhere(req, { id: member.id }), transaction });
+      await member.reload({ transaction });
+      return MemberLessonPackage.create({
+        memberId: member.id,
+        lessonPackageId: lessonPackage.id,
+        assignedAt: new Date(),
+        originalPrice,
+        discountType: safeDiscountType,
+        discountValue: safeDiscountValue,
+        finalPrice,
+        studioId: getAuthenticatedStudioId(req),
+      }, { transaction });
     });
     // Notification: new package assigned (non-blocking).
     try {
@@ -772,29 +788,16 @@ exports.addLessonPackage = async (req, res) => {
 exports.addPayment = async (req, res) => {
   try {
     const { amount, paymentMethodId, date } = req.body;
-    const studioId = getAuthenticatedStudioId(req);
     if (amount === undefined || amount === null || !paymentMethodId || !date) return res.status(400).json({ error: 'Missing required fields' });
     if (isNaN(amount) || Number(amount) === 0) return res.status(400).json({ error: 'Amount must be a non-zero number (negative for refunds)' });
     const member = await Member.findOne({ where: withStudioWhere(req, { id: req.params.id }) });
     if (!member) return res.sendStatus(404);
-    const paymentMethod = await PaymentMethod.findOne({ where: { id: paymentMethodId, studioId } });
-    if (!paymentMethod) return res.sendStatus(404);
     const signedAmount = Number(amount);
-    if (signedAmount < 0) {
-      const credit = Math.max(0, -Number(member.totalDebt));
-      if (credit <= 0) {
-        return res.status(400).json({ error: 'Üyenin iade edilebilecek kredi bakiyesi yok.' });
-      }
-      if (Math.abs(signedAmount) > credit) {
-        return res.status(400).json({ error: `İade tutarı üyenin kredi bakiyesini aşamaz (kredi: ${credit}).` });
-      }
-    }
-    const payment = await Payment.create({ memberId: member.id, amount: signedAmount, paymentMethodId, date, studioId });
-    member.totalDebt = Number(member.totalDebt) - signedAmount;
-    await member.save();
+    const payment = await createSignedPayment(req, member.id, signedAmount, paymentMethodId, date);
     res.status(201).json(payment);
   } catch (err) {
-    res.status(400).json({ error: err.message });
+    if (err.status === 404) return res.sendStatus(404);
+    res.status(err.status || 400).json({ error: err.message });
   }
 };
 
@@ -865,6 +868,13 @@ exports.addAttendance = async (req, res) => {
   try {
     const { salonId, date } = req.body;
     const studioId = getAuthenticatedStudioId(req);
+    if (req.body.kind === 'no_show') {
+      const attendance = await createNoShow(req, req.params.id);
+      return res.status(201).json(attendance);
+    }
+    if (req.body.kind !== undefined && req.body.kind !== 'completed') {
+      return res.status(400).json({ error: 'Invalid attendance kind' });
+    }
     if (!salonId || !date) return res.status(400).json({ error: 'Missing required fields' });
     if (req.user && req.user.role === 'instructor') {
       const assigned = Array.isArray(req.user.assignedSalonIds) ? req.user.assignedSalonIds.map(Number) : [];
@@ -905,8 +915,7 @@ exports.addAttendance = async (req, res) => {
     }
     const instructorId = instructorResolution.instructorId;
 
-    if (member.remainingLessons <= 0) return res.status(400).json({ error: 'No remaining lessons' });
-    const attendance = await Attendance.create({
+    const attendance = await createDeductedAttendance({
       memberId: member.id,
       salonId,
       date: attendanceDateTime,
@@ -914,8 +923,6 @@ exports.addAttendance = async (req, res) => {
       instructorId,
       studioId,
     });
-    member.remainingLessons = Number(member.remainingLessons) - 1;
-    await member.save();
     // Notification: remaining-lessons threshold (2/0) after successful attendance.
     try {
       await packageNotificationService.checkRemainingLessonsThreshold(member.id, { studioId });
@@ -924,6 +931,6 @@ exports.addAttendance = async (req, res) => {
     }
     res.status(201).json(attendance);
   } catch (err) {
-    res.status(400).json({ error: err.message });
+    res.status(err.status || 400).json({ error: err.message });
   }
 };

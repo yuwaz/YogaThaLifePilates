@@ -159,6 +159,7 @@ async function run() {
       role: 'admin',
       permissions: ['settings', 'members', 'reservations', 'attendances', 'payments:create'],
     });
+    await studio.update({ ownerUserId: admin.id });
     const instructor = await createUserForStudio(studio, {
       label,
       role: 'instructor',
@@ -600,12 +601,12 @@ async function run() {
       expect402(response, { subscriptionStatus: 'cancelled' });
     });
 
-    await test('20) fallback-derived Studio 1 context returns 503 on protected route', async () => {
+    await test('20) token without studio context is rejected before the subscription check', async () => {
       await clearEntitlements(tenant.studio.id);
       await setLegacyStatus(tenant.studio, 'active', null);
       const fallbackToken = makeFallbackToken(tenant.admin);
       const response = await requestJson(server, { method: 'GET', routePath: '/settings/users', token: fallbackToken });
-      expect503(response);
+      assert.strictEqual(response.statusCode, 403);
     });
 
     await test('21) explicit legitimate Studio 1 context is evaluated normally', async () => {
@@ -645,9 +646,13 @@ async function run() {
     });
 
     await test('24) 503 payload matches exact contract', async () => {
-      const fallbackToken = makeFallbackToken(tenant.admin);
-      const response = await requestJson(server, { method: 'GET', routePath: '/settings/users', token: fallbackToken });
-      expect503(response);
+      const failingServer = await startServer(buildApp({ usersRouteOverride: loadUsersRouteWithFailingResolver() }));
+      try {
+        const response = await requestJson(failingServer, { method: 'GET', routePath: '/settings/users', token: blockedAdminToken });
+        expect503(response);
+      } finally {
+        await stopServer(failingServer);
+      }
     });
 
     await test('25) 402 does not invalidate authentication', async () => {
@@ -834,7 +839,7 @@ async function run() {
       const purchaseIntentRoute = findRoute(subscriptionRouter, 'post', '/apple/purchase-intent');
       assert.ok(purchaseIntentRoute);
       const handlers = purchaseIntentRoute.route.stack.map((layer) => layer.handle && layer.handle.name).filter(Boolean);
-      assert.deepStrictEqual(handlers, ['authenticateToken', 'createApplePurchaseIntent']);
+      assert.deepStrictEqual(handlers, ['authenticateToken', 'requireStudioOwner', 'createApplePurchaseIntent']);
     });
 
     await test('44) 402 denial causes no domain data mutation', async () => {
@@ -846,11 +851,11 @@ async function run() {
       assert.deepStrictEqual(after, before);
     });
 
-    await test('45) 503 denial causes no domain data mutation', async () => {
+    await test('45) ambiguous token denial causes no domain data mutation', async () => {
       const before = await snapshotCounts();
       const fallbackToken = makeFallbackToken(tenant.admin);
       const response = await requestJson(server, { method: 'GET', routePath: '/settings/users', token: fallbackToken });
-      expect503(response);
+      assert.strictEqual(response.statusCode, 403);
       const after = await snapshotCounts();
       assert.deepStrictEqual(after, before);
     });

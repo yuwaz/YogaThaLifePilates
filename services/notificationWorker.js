@@ -1,6 +1,7 @@
 const { Op } = require('sequelize');
 const { sequelize, Notification, NotificationJob, Reservation, Member, MemberLessonPackage, User } = require('../models');
 const { enqueuePushDeliveries } = require('./pushDeliveryService');
+const { TEACHING_ROLES } = require('./attendanceInstructorService');
 
 const BASE_BACKOFF_MS = 60 * 1000; // 1 minute
 const MAX_BACKOFF_MS = 60 * 60 * 1000; // 1 hour
@@ -200,7 +201,7 @@ async function classReminderJobHandler(job) {
     }
     // Verify the instructor still belongs to this studio.
     const instructor = await User.findOne({
-      where: { id: targetInstructorId, studioId: job.studioId, role: 'instructor' },
+      where: { id: targetInstructorId, studioId: job.studioId, role: TEACHING_ROLES },
       attributes: ['id'],
     });
     if (!instructor) return { created: 0, skipped: 'instructor-not-in-studio' };
@@ -295,7 +296,7 @@ async function memberInactiveJobHandler(job) {
   const { Attendance } = require('../models');
   const cutoff = new Date(Date.now() - 14 * 24 * 60 * 60 * 1000);
   const recentAttendance = await Attendance.findOne({
-    where: { memberId, studioId: job.studioId, date: { [Op.gt]: cutoff } },
+    where: { memberId, studioId: job.studioId, kind: 'completed', date: { [Op.gt]: cutoff } },
     attributes: ['id'],
   });
   if (recentAttendance) return { created: 0, skipped: 'no-longer-inactive' };

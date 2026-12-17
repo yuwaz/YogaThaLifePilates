@@ -95,6 +95,7 @@ app.use((req, res, next) => {
 const ensureMemberSoftDeleteColumns = require('./ensureMemberSoftDeleteColumns');
 const ensureAttendanceReservationColumn = require('./ensureAttendanceReservationColumn');
 const ensureAttendanceInstructorColumn = require('./ensureAttendanceInstructorColumn');
+const ensureAttendanceKindColumns = require('./ensureAttendanceKindColumns');
 const ensureMemberMeasurementsTable = require('./ensureMemberMeasurementsTable');
 const ensureInstructorPayoutAndSessionTypeColumns = require('./ensureInstructorPayoutAndSessionTypeColumns');
 const ensureManualCardUsagesTable = require('./ensureManualCardUsagesTable');
@@ -175,6 +176,7 @@ const PORT = process.env.PORT || 3000;
   await ensureMemberSoftDeleteColumns();
   await ensureAttendanceReservationColumn();
   await ensureAttendanceInstructorColumn();
+  await ensureAttendanceKindColumns();
   await ensureMemberMeasurementsTable();
   await ensureStudioScopedUserMemberUniqueness();
   await ensureInstructorPayoutAndSessionTypeColumns();

@@ -19,6 +19,17 @@ module.exports = (sequelize) => {
       type: DataTypes.DATE,
       allowNull: false,
     },
+    kind: {
+      type: DataTypes.STRING,
+      allowNull: false,
+      defaultValue: 'completed',
+      validate: { isIn: [['completed', 'no_show']] },
+    },
+    noShowLocalDate: {
+      type: DataTypes.STRING(10),
+      allowNull: false,
+      defaultValue: '',
+    },
     reservationId: {
       type: DataTypes.INTEGER,
       allowNull: true,
@@ -36,6 +47,13 @@ module.exports = (sequelize) => {
         key: 'id',
       },
     },
+  }, {
+    indexes: [{
+      name: 'attendances_no_show_member_date_unique',
+      unique: true,
+      fields: ['studioId', 'memberId', 'noShowLocalDate'],
+      where: { kind: 'no_show' },
+    }],
   });
   return Attendance;
 };

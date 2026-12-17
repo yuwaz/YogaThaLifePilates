@@ -190,9 +190,13 @@ async function memberMarkAllRead(req, res) {
 }
 
 // --- Staff inbox (admin/instructor; studio from staff token) ---
+function staffRecipientType(req) {
+  return req.user.role === 'admin' ? { [Op.in]: ['admin', 'instructor'] } : 'instructor';
+}
+
 async function staffInbox(req, res) {
   try {
-    const recipientType = req.user.role === 'instructor' ? 'instructor' : 'admin';
+    const recipientType = staffRecipientType(req);
     const result = await listForRecipient({
       studioId: req.user.studioId, recipientType, recipientId: req.user.id, query: req.query,
     });
@@ -204,7 +208,7 @@ async function staffInbox(req, res) {
 
 async function staffUnreadCount(req, res) {
   try {
-    const recipientType = req.user.role === 'instructor' ? 'instructor' : 'admin';
+    const recipientType = staffRecipientType(req);
     const result = await unreadCountForRecipient({
       studioId: req.user.studioId, recipientType, recipientId: req.user.id,
     });
@@ -216,7 +220,7 @@ async function staffUnreadCount(req, res) {
 
 async function staffMarkRead(req, res) {
   try {
-    const recipientType = req.user.role === 'instructor' ? 'instructor' : 'admin';
+    const recipientType = staffRecipientType(req);
     const result = await markReadForRecipient({
       studioId: req.user.studioId, recipientType, recipientId: req.user.id, notificationId: req.params.id,
     });
@@ -228,7 +232,7 @@ async function staffMarkRead(req, res) {
 
 async function staffMarkAllRead(req, res) {
   try {
-    const recipientType = req.user.role === 'instructor' ? 'instructor' : 'admin';
+    const recipientType = staffRecipientType(req);
     const result = await markAllReadForRecipient({
       studioId: req.user.studioId, recipientType, recipientId: req.user.id,
     });

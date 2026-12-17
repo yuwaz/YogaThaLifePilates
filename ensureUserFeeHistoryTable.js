@@ -1,4 +1,5 @@
 const { sequelize, User, Studio } = require('./models');
+const { TEACHING_ROLES } = require('./services/attendanceInstructorService');
 
 async function tableExists(tableName) {
   const [rows] = await sequelize.query(
@@ -30,8 +31,8 @@ async function ensureUserFeeHistoryTable() {
     ON UserFeeHistories (studioId, userId, effectiveFromDate);
   `);
 
-  // Baseline seed: one history row per teaching-capable user (instructor or stable
-  // owner admin) with CURRENT fees. The baseline is anchored at a virtual date
+  // Baseline seed: one history row per teaching-capable user with CURRENT fees.
+  // The baseline is anchored at a virtual date
   // (1970-01-01) before all real history so it stays immutable: sessions before
   // the migration date always resolve to it, while fee edits on the migration
   // date itself create a separate row at the real studio-local date. Historical
@@ -42,14 +43,14 @@ async function ensureUserFeeHistoryTable() {
 
   const BASELINE_DATE = '1970-01-01';
 
-  const studios = await Studio.findAll({ attributes: ['id', 'ownerUserId'] });
+  const studios = await Studio.findAll({ attributes: ['id'] });
   for (const studio of studios) {
     const users = await User.findAll({
       where: { studioId: studio.id },
       attributes: ['id', 'role', 'groupSessionFee', 'individualSessionFee'],
     });
     const eligible = users.filter(
-      (user) => user.role === 'instructor' || (studio.ownerUserId !== null && Number(studio.ownerUserId) === Number(user.id))
+      (user) => TEACHING_ROLES.includes(user.role)
     );
     if (eligible.length === 0) continue;
 

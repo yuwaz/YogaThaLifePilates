@@ -1,5 +1,6 @@
-const { Payment, Member, PaymentMethod } = require('../models');
-const { withStudioWhere, getAuthenticatedStudioId } = require('../middleware/tenantContext');
+const { sequelize, Payment, Member, PaymentMethod } = require('../models');
+const { withStudioWhere } = require('../middleware/tenantContext');
+const { createSignedPayment, applyMemberDebtDelta } = require('../services/paymentBalanceService');
 
 // One consistent balance rule: balance = net package charges − signed payments.
 // Positive amount = payment (reduces debt); negative amount = refund (increases
@@ -10,18 +11,6 @@ function validateSignedAmount(amount) {
     return { error: 'Amount must be a non-zero number (negative for refunds)' };
   }
   return { value: Number(amount) };
-}
-
-function validateRefundAgainstCredit(member, signedAmount) {
-  if (signedAmount >= 0) return null; // payments need no credit check
-  const credit = Math.max(0, -Number(member.totalDebt));
-  if (credit <= 0) {
-    return 'Üyenin iade edilebilecek kredi bakiyesi yok.';
-  }
-  if (Math.abs(signedAmount) > credit) {
-    return `İade tutarı üyenin kredi bakiyesini aşamaz (kredi: ${credit}).`;
-  }
-  return null;
 }
 
 // GET /settings/payments
@@ -47,7 +36,6 @@ exports.createPayment = async (req, res) => {
   try {
     console.log('POST /settings/payments hit');
     const { memberId, amount, paymentMethodId, date } = req.body;
-    const studioId = getAuthenticatedStudioId(req);
     if (!memberId || amount === undefined || amount === null || !paymentMethodId || !date) {
       return res.status(400).json({ message: 'Missing required fields' });
     }
@@ -55,17 +43,11 @@ exports.createPayment = async (req, res) => {
     if (parsed.error) return res.status(400).json({ message: parsed.error });
     const member = await Member.findOne({ where: withStudioWhere(req, { id: memberId }) });
     if (!member) return res.status(404).json({ message: 'Member not found' });
-    const paymentMethod = await PaymentMethod.findOne({ where: withStudioWhere(req, { id: paymentMethodId }) });
-    if (!paymentMethod) return res.status(404).json({ message: 'Payment method not found' });
-    const refundError = validateRefundAgainstCredit(member, parsed.value);
-    if (refundError) return res.status(400).json({ message: refundError });
-    const payment = await Payment.create({ memberId, amount: parsed.value, paymentMethodId, date, studioId });
-    member.totalDebt = Number(member.totalDebt) - parsed.value;
-    await member.save();
+    const payment = await createSignedPayment(req, memberId, parsed.value, paymentMethodId, date);
     res.status(201).json(payment);
   } catch (err) {
-    console.error('Error in POST /settings/payments:', err);
-    res.status(500).json({ message: err.message });
+    if (!err.status) console.error('Error in POST /settings/payments:', err);
+    res.status(err.status || 500).json({ message: err.message });
   }
 };
 
@@ -74,52 +56,45 @@ exports.updatePayment = async (req, res) => {
   try {
     console.log('PUT /settings/payments/:id hit');
     const { amount, paymentMethodId, date } = req.body;
-    const payment = await Payment.findOne({ where: withStudioWhere(req, { id: req.params.id }) });
-    if (!payment) return res.status(404).json({ message: 'Payment not found' });
-
-    // Save old amount for debt adjustment
-    const oldAmount = parseFloat(payment.amount);
-    let newAmount = oldAmount;
-    if (amount !== undefined) {
-      const parsed = validateSignedAmount(amount);
-      if (parsed.error) return res.status(400).json({ message: parsed.error });
-      newAmount = parsed.value;
-    }
-    if (paymentMethodId !== undefined) {
-      const paymentMethod = await PaymentMethod.findOne({ where: withStudioWhere(req, { id: paymentMethodId }) });
-      if (!paymentMethod) return res.status(404).json({ message: 'Payment method not found' });
-      payment.paymentMethodId = paymentMethodId;
-    }
-    if (date !== undefined) payment.date = date;
-
-    // Adjust member's totalDebt by the difference (signed: refunds negative).
-    const member = await Member.findOne({ where: withStudioWhere(req, { id: payment.memberId }) });
-    if (member) {
-      // Formula: member.totalDebt = member.totalDebt - (newAmount - oldAmount)
+    const updatedPayment = await sequelize.transaction({ type: 'IMMEDIATE' }, async (transaction) => {
+      const payment = await Payment.findOne({ where: withStudioWhere(req, { id: req.params.id }), transaction });
+      if (!payment) throw Object.assign(new Error('Payment not found'), { status: 404 });
+      const oldAmount = parseFloat(payment.amount);
+      let newAmount = oldAmount;
+      if (amount !== undefined) {
+        const parsed = validateSignedAmount(amount);
+        if (parsed.error) throw Object.assign(new Error(parsed.error), { status: 400 });
+        newAmount = parsed.value;
+      }
+      if (paymentMethodId !== undefined) {
+        const paymentMethod = await PaymentMethod.findOne({ where: withStudioWhere(req, { id: paymentMethodId }), transaction });
+        if (!paymentMethod) throw Object.assign(new Error('Payment method not found'), { status: 404 });
+      }
+      const member = await Member.findOne({ where: withStudioWhere(req, { id: payment.memberId }), transaction });
+      if (!member) throw Object.assign(new Error('Member not found'), { status: 404 });
       const nextDebt = parseFloat(member.totalDebt) - (newAmount - oldAmount);
-      // Refund-direction change: the resulting credit may not exceed the credit
-      // available before this payment plus the credit this payment itself granted.
       if (newAmount < oldAmount) {
         const creditBefore = Math.max(0, -parseFloat(member.totalDebt));
         const maxResultingCredit = creditBefore + Math.max(0, oldAmount);
         const resultingCredit = Math.max(0, -nextDebt);
         if (resultingCredit > maxResultingCredit) {
-          return res.status(400).json({ message: `İade tutarı üyenin kredi bakiyesini aşamaz (kredi: ${creditBefore}).` });
+          throw Object.assign(new Error(`İade tutarı üyenin kredi bakiyesini aşamaz (kredi: ${creditBefore}).`), { status: 400 });
         }
       }
-      payment.amount = newAmount;
-      await payment.save();
-      member.totalDebt = nextDebt;
-      await member.save();
-    } else {
-      payment.amount = newAmount;
-      await payment.save();
-    }
 
-    res.json(payment);
+      const values = { amount: newAmount };
+      if (paymentMethodId !== undefined) values.paymentMethodId = paymentMethodId;
+      if (date !== undefined) values.date = date;
+      const [updated] = await Payment.update(values, { where: withStudioWhere(req, { id: payment.id }), transaction });
+      if (updated !== 1) throw new Error('Payment update failed');
+      await applyMemberDebtDelta(req, member.id, oldAmount - newAmount, transaction);
+      await payment.reload({ transaction });
+      return payment;
+    });
+    res.json(updatedPayment);
   } catch (err) {
-    console.error('Error in PUT /settings/payments/:id:', err);
-    res.status(500).json({ message: err.message });
+    if (!err.status) console.error('Error in PUT /settings/payments/:id:', err);
+    res.status(err.status || 500).json({ message: err.message });
   }
 };
 
@@ -127,24 +102,18 @@ exports.updatePayment = async (req, res) => {
 exports.deletePayment = async (req, res) => {
   try {
     console.log('DELETE /settings/payments/:id hit');
-    const payment = await Payment.findOne({ where: withStudioWhere(req, { id: req.params.id }) });
-    if (!payment) return res.status(404).json({ message: 'Payment not found' });
-
-    // Store memberId and amount before deleting
-    const memberId = payment.memberId;
-    const amount = parseFloat(payment.amount);
-
-    await payment.destroy();
-
-    // After deleting, load member and restore debt
-    const member = await Member.findOne({ where: withStudioWhere(req, { id: memberId }) });
-    if (!member) return res.status(404).json({ message: 'Member not found' });
-    member.totalDebt = parseFloat(member.totalDebt) + amount;
-    await member.save();
-
+    await sequelize.transaction({ type: 'IMMEDIATE' }, async (transaction) => {
+      const payment = await Payment.findOne({ where: withStudioWhere(req, { id: req.params.id }), transaction });
+      if (!payment) throw Object.assign(new Error('Payment not found'), { status: 404 });
+      const member = await Member.findOne({ where: withStudioWhere(req, { id: payment.memberId }), transaction });
+      if (!member) throw Object.assign(new Error('Member not found'), { status: 404 });
+      const deleted = await Payment.destroy({ where: withStudioWhere(req, { id: payment.id }), transaction });
+      if (deleted !== 1) throw new Error('Payment deletion failed');
+      await applyMemberDebtDelta(req, member.id, parseFloat(payment.amount), transaction);
+    });
     res.sendStatus(204);
   } catch (err) {
-    console.error('Error in DELETE /settings/payments/:id:', err);
-    res.status(500).json({ message: err.message });
+    if (!err.status) console.error('Error in DELETE /settings/payments/:id:', err);
+    res.status(err.status || 500).json({ message: err.message });
   }
 };

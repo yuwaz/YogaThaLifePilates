@@ -6,4 +6,9 @@ async function getStudioOwnerUserId(studioId) {
   return studio && Number.isInteger(studio.ownerUserId) ? studio.ownerUserId : null;
 }
 
-module.exports = { getStudioOwnerUserId };
+function isStudioOwner(user, ownerUserId) {
+  return Boolean(user && user.role === 'admin' && Number.isSafeInteger(ownerUserId)
+    && ownerUserId > 0 && user.id === ownerUserId);
+}
+
+module.exports = { getStudioOwnerUserId, isStudioOwner };

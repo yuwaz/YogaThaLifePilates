@@ -139,7 +139,7 @@ async function run() {
   const historyOwner = await UserFeeHistory.findAll({ where: { userId: owner.id } });
   assert.strictEqual(historyOwner.length, 1, 'baseline row for owner-teacher');
   const historyLaterAdmin = await UserFeeHistory.findAll({ where: { userId: laterAdmin.id } });
-  assert.strictEqual(historyLaterAdmin.length, 0, 'non-teaching later admin gets no baseline');
+  assert.strictEqual(historyLaterAdmin.length, 1, 'staff admin gets one baseline');
   console.log('Phase 2 OK: baseline seeded once per teaching-capable user at 1970-01-01, idempotent');
 
   // Pre-migration report amounts unchanged after seeding.

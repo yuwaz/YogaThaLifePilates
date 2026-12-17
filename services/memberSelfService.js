@@ -97,6 +97,7 @@ function attendancePayload(attendance) {
   return {
     id: attendance.id,
     date: attendance.date,
+    kind: attendance.kind,
     reservationId: attendance.reservationId,
     salon: attendance.Salon ? { id: attendance.Salon.id, name: attendance.Salon.name } : null,
     instructor: attendance.Instructor ? { id: attendance.Instructor.id, name: attendance.Instructor.username } : null,
@@ -208,7 +209,7 @@ async function getAttendances(req) {
   const { memberId, studioId } = getContext(req);
   const attendances = await Attendance.findAll({
     where: { memberId, studioId },
-    attributes: ['id', 'date', 'reservationId', 'salonId', 'instructorId'],
+    attributes: ['id', 'date', 'kind', 'reservationId', 'salonId', 'instructorId'],
     include: [
       { model: Salon, attributes: ['id', 'name'], required: false },
       { model: Reservation, attributes: ['id'], required: false },

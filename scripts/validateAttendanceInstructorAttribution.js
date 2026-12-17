@@ -65,7 +65,7 @@ async function run() {
   });
   const laterAdmin = await User.create({
     username: 'laterAdmin', password: 'hash', role: 'admin', assignedSalonIds: [], permissions: [],
-    groupSessionFee: 0, individualSessionFee: 0, studioId: studio.id,
+    groupSessionFee: 55, individualSessionFee: 110, studioId: studio.id,
   });
 
   const studioB = await Studio.create({
@@ -146,29 +146,29 @@ async function run() {
     console.log('Case 3 OK: admin can select instructor');
   }
 
-  // --- Case 4: non-teaching-capable admin must select explicitly ---
+  // --- Case 4: staff admin defaults to self and can select another teacher ---
   const member4 = await makeMember('Member Four', '+905550000004', null);
   await makeReservation(member4.id, DAY2, TIME2);
   {
     const resNoId = mockRes();
     await attendanceController.addAttendance(
       reqFor(asLaterAdmin, { memberId: member4.id, salonId: salon.id, date: DAY2 }), resNoId);
-    assert.strictEqual(resNoId.statusCode, 400, 'non-teaching admin without instructorId must be rejected');
+    assert.strictEqual(resNoId.statusCode, 201, JSON.stringify(resNoId.body));
+    assert.strictEqual(Number(resNoId.body.instructorId), laterAdmin.id);
     const resWithId = mockRes();
-    await attendanceController.addAttendance(
-      reqFor(asLaterAdmin, { memberId: member4.id, salonId: salon.id, date: DAY2, instructorId: instructorB.id }), resWithId);
-    assert.strictEqual(resWithId.statusCode, 201, JSON.stringify(resWithId.body));
+    await attendanceController.updateAttendance(
+      reqFor(asLaterAdmin, { salonId: salon.id, instructorId: instructorB.id }, { params: { id: resNoId.body.id } }), resWithId);
+    assert.strictEqual(resWithId.statusCode, 200, JSON.stringify(resWithId.body));
     assert.strictEqual(Number(resWithId.body.instructorId), instructorB.id);
-    console.log('Case 4 OK: non-teaching admin requires explicit selection');
+    console.log('Case 4 OK: staff admin defaults to self and can select another teacher');
   }
 
-  // --- Case 5: invalid / cross-studio / non-teaching selections rejected ---
+  // --- Case 5: invalid and cross-studio selections rejected ---
   const member5 = await makeMember('Member Five', '+905550000005', null);
   await makeReservation(member5.id, DAY1, TIME1);
   {
     for (const [label, badId, expected] of [
       ['cross-studio instructor', crossStudioInstructor.id, 404],
-      ['non-teaching later admin', laterAdmin.id, 404],
       ['missing user', 999999, 404],
       ['non-numeric', 'abc', 400],
     ]) {
@@ -177,7 +177,7 @@ async function run() {
         reqFor(asOwner, { memberId: member5.id, salonId: salon.id, date: DAY1, instructorId: badId }), res);
       assert.strictEqual(res.statusCode, expected, `${label}: expected ${expected}, got ${res.statusCode} ${JSON.stringify(res.body)}`);
     }
-    console.log('Case 5 OK: invalid/cross-studio/non-teaching instructorId rejected');
+    console.log('Case 5 OK: invalid and cross-studio instructorId rejected');
   }
 
   // --- Case 6: same class slot, different instructor -> allowed (concurrent instructors) ---
@@ -363,6 +363,50 @@ async function run() {
     assert.strictEqual(Number(rowB.totalInstructorPayout), 80, 'one group session x instructorB groupSessionFee');
     assert.strictEqual(Number(report.summary.estimatedInstructorCost), 80);
     console.log('Case 13 OK: same class produces exactly one payout');
+  }
+
+  // Both attendance endpoints attribute admin teachers and pay once per slot.
+  {
+    const day = new Date(Date.now() - 3 * 86400000).toISOString().slice(0, 10);
+    const first = await makeMember('Admin Teacher One', '+905550000013', null);
+    const second = await makeMember('Admin Teacher Two', '+905550000014', null);
+    await makeReservation(first.id, day, TIME1);
+    await makeReservation(second.id, day, TIME1);
+    const firstRes = mockRes();
+    await attendanceController.addAttendance(reqFor(asLaterAdmin, { memberId: first.id, salonId: salon.id, date: day }), firstRes);
+    assert.strictEqual(firstRes.statusCode, 201, JSON.stringify(firstRes.body));
+    assert.strictEqual(Number(firstRes.body.instructorId), laterAdmin.id);
+    const secondRes = mockRes();
+    await memberController.addAttendance(
+      reqFor(asOwner, { salonId: salon.id, date: day, instructorId: laterAdmin.id }, { params: { id: second.id } }), secondRes);
+    assert.strictEqual(secondRes.statusCode, 201, JSON.stringify(secondRes.body));
+    assert.strictEqual(Number(secondRes.body.instructorId), laterAdmin.id);
+    const report = mockRes();
+    await reportsController.getReports(reqFor(asOwner, {}, { query: { mode: 'daily', startDate: day, endDate: day } }), report);
+    assert.strictEqual(report.statusCode, 200);
+    const row = report.body.instructorSessionBreakdown.find((r) => Number(r.instructorId) === laterAdmin.id);
+    assert.strictEqual(row.participantCount, 2);
+    assert.strictEqual(row.sessionCount, 1);
+    assert.strictEqual(Number(row.totalInstructorPayout), 55);
+    const fees = mockRes();
+    await require('../controllers/userController').updateUserFees(
+      reqFor(asOwner, { groupSessionFee: 99, individualSessionFee: 110 }, { params: { id: laterAdmin.id } }), fees);
+    assert.strictEqual(fees.statusCode, 200, JSON.stringify(fees.body));
+    const historicalReport = mockRes();
+    await reportsController.getReports(reqFor(asOwner, {}, { query: { mode: 'daily', startDate: day, endDate: day } }), historicalReport);
+    const historicalRow = historicalReport.body.instructorSessionBreakdown.find((r) => Number(r.instructorId) === laterAdmin.id);
+    assert.strictEqual(Number(historicalRow.totalInstructorPayout), 55, 'fee edits must not reprice earlier admin sessions');
+    const today = await require('../services/instructorFeeHistoryService').getStudioLocalDate(studio.id);
+    const todayMember = await makeMember('Admin Teacher Today', '+905550000015', null);
+    await makeReservation(todayMember.id, today, TIME1);
+    const todayAttendance = mockRes();
+    await attendanceController.addAttendance(reqFor(asLaterAdmin, { memberId: todayMember.id, salonId: salon.id, date: today }), todayAttendance);
+    assert.strictEqual(todayAttendance.statusCode, 201);
+    const todayReport = mockRes();
+    await reportsController.getReports(reqFor(asOwner, {}, { query: { mode: 'daily', startDate: today, endDate: today } }), todayReport);
+    const todayRow = todayReport.body.instructorSessionBreakdown.find((r) => Number(r.instructorId) === laterAdmin.id);
+    assert.strictEqual(Number(todayRow.totalInstructorPayout), 99, 'new admin sessions use the new fee');
+    console.log('Staff admin attendance on both endpoints pays once per slot');
   }
 
   console.log('All attendance-instructor-attribution cases passed.');

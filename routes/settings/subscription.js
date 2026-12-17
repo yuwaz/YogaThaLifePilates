@@ -1,5 +1,5 @@
 const express = require('express');
-const { authenticateToken } = require('../../middleware/auth');
+const { authenticateToken, requireStudioOwner } = require('../../middleware/auth');
 const {
   getManagementStatus,
   updateManagementStatus,
@@ -10,6 +10,6 @@ const router = express.Router();
 router.use(authenticateToken);
 
 router.get('/', getManagementStatus);
-router.patch('/', updateManagementStatus);
+router.patch('/', requireStudioOwner, updateManagementStatus);
 
 module.exports = router;

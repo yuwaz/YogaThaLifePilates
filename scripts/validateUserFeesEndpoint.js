@@ -43,7 +43,7 @@ async function run() {
   });
   const laterAdminA = await User.create({
     username: 'laterAdminA', password: 'hash', role: 'admin', assignedSalonIds: [], permissions: [],
-    studioId: studioA.id,
+    groupSessionFee: 40, individualSessionFee: 60, studioId: studioA.id,
   });
 
   const studioB = await Studio.create({
@@ -86,14 +86,51 @@ async function run() {
     console.log('Case B OK: instructor fee update accepted, role remains instructor');
   }
 
-  // Case C: later admin rejected
+  // Case C: staff admin accepted and receives a baseline before fee edits.
   {
+    const { buildFeeResolver, getStudioLocalDate } = require('../services/instructorFeeHistoryService');
+    const before = await buildFeeResolver({ studioId: studioA.id, instructorIds: [laterAdminA.id] });
+    assert.strictEqual(before.feeFor(laterAdminA.id, '2000-01-01').groupSessionFee, 40);
     const res = mockRes();
     await userController.updateUserFees(patchFeesReq(ownerA, laterAdminA.id, { groupSessionFee: 10, individualSessionFee: 10 }), res);
-    assert.strictEqual(res.statusCode, 404);
-    const stillZero = await User.findByPk(laterAdminA.id);
-    assert.strictEqual(Number(stillZero.groupSessionFee), 0);
-    console.log('Case C OK: later admin rejected (404), not mutated');
+    assert.strictEqual(res.statusCode, 200);
+    assert.strictEqual(res.body.role, 'admin');
+    const history = await require('../models').UserFeeHistory.findAll({
+      where: { userId: laterAdminA.id, studioId: studioA.id }, order: [['effectiveFromDate', 'ASC']],
+    });
+    assert.strictEqual(history.length, 2);
+    assert.strictEqual(String(history[0].effectiveFromDate), '1970-01-01');
+    assert.strictEqual(Number(history[0].groupSessionFee), 40);
+    assert.strictEqual(Number(history[1].groupSessionFee), 10);
+    const after = await buildFeeResolver({ studioId: studioA.id, instructorIds: [laterAdminA.id] });
+    assert.strictEqual(after.feeFor(laterAdminA.id, '2000-01-01').groupSessionFee, 40);
+    assert.strictEqual(after.feeFor(laterAdminA.id, await getStudioLocalDate(studioA.id)).groupSessionFee, 10);
+    const generic = mockRes();
+    await userController.updateUser(patchFeesReq(ownerA, laterAdminA.id, { groupSessionFee: 25 }), generic);
+    assert.strictEqual(generic.statusCode, 200);
+    const ensure = require('../ensureUserFeeHistoryTable');
+    await ensure();
+    await ensure();
+    const preserved = await require('../models').UserFeeHistory.findAll({
+      where: { userId: laterAdminA.id, studioId: studioA.id }, order: [['effectiveFromDate', 'ASC']],
+    });
+    assert.strictEqual(preserved.length, 2);
+    assert.strictEqual(Number(preserved[0].groupSessionFee), 40);
+    assert.strictEqual(Number(preserved[1].groupSessionFee), 25);
+    const genericAdmin = await User.create({
+      username: 'generic-admin', password: 'hash', role: 'admin', studioId: studioA.id,
+      groupSessionFee: 70, individualSessionFee: 80,
+    });
+    const firstGeneric = mockRes();
+    await userController.updateUser(patchFeesReq(ownerA, genericAdmin.id, { groupSessionFee: 90 }), firstGeneric);
+    assert.strictEqual(firstGeneric.statusCode, 200);
+    const genericHistory = await require('../models').UserFeeHistory.findAll({
+      where: { userId: genericAdmin.id, studioId: studioA.id }, order: [['effectiveFromDate', 'ASC']],
+    });
+    assert.strictEqual(genericHistory.length, 2);
+    assert.strictEqual(Number(genericHistory[0].groupSessionFee), 70);
+    assert.strictEqual(Number(genericHistory[1].groupSessionFee), 90);
+    console.log('Case C OK: staff admin fees recorded without overwriting baseline');
   }
 
   // Case D: cross-studio user rejected

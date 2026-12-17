@@ -73,10 +73,11 @@ async function run() {
   const listIds = resGetInstructors.body.map((u) => u.id);
   assert.ok(listIds.includes(ownerA.id), 'owner should be included');
   assert.ok(listIds.includes(instructorA.id), 'instructor should be included');
-  assert.ok(!listIds.includes(laterAdminA.id), 'later admin must be excluded');
+  assert.ok(listIds.includes(laterAdminA.id), 'staff admin must be included');
+  assert.strictEqual(resGetInstructors.body.find((u) => u.id === laterAdminA.id).role, 'admin');
   const ownerRow = resGetInstructors.body.find((u) => u.id === ownerA.id);
   assert.strictEqual(ownerRow.role, 'admin', 'owner role must not be misreported as instructor');
-  console.log('Case C OK: instructor-capable list = [owner, instructor], later admin excluded, owner role truthful');
+  console.log('Case C OK: instructor-capable list includes staff admins with truthful roles');
 
   // --- Case D: cross-studio isolation ---
   const studioB = await Studio.create({
@@ -96,7 +97,7 @@ async function run() {
   assert.ok(!listIdsB.includes(ownerA.id) && !listIdsB.includes(instructorA.id), 'Studio A owner/instructor must never appear in Studio B');
   console.log('Case D OK: cross-studio isolation preserved');
 
-  // --- Case E: Member assignedInstructorId validation (owner accepted, later admin rejected, cross-studio rejected) ---
+  // --- Case E: Member assignedInstructorId validation ---
   const salonA = await require('../models').Salon.create({ name: 'Salon A', type: 'Yoga', studioId: studioA.id });
   const memberTypeA = await MemberType.create({ name: 'Standard', color: '#123456', studioId: studioA.id });
 
@@ -125,11 +126,27 @@ async function run() {
   assert.strictEqual(instructorAcceptedRes.body.assignedInstructorId, instructorA.id);
 
   const laterAdminRes = await tryCreateMember(laterAdminA.id);
-  assert.strictEqual(laterAdminRes.statusCode, 404, 'later admin must be rejected as assignedInstructorId');
+  assert.strictEqual(laterAdminRes.statusCode, 201, 'staff admin must be accepted as assignedInstructorId');
+  assert.strictEqual(laterAdminRes.body.assignedInstructorId, laterAdminA.id);
 
   const crossStudioRes = await tryCreateMember(ownerB.id);
   assert.strictEqual(crossStudioRes.statusCode, 404, 'cross-studio user must be rejected as assignedInstructorId');
-  console.log('Case E OK: owner accepted, instructor accepted, later admin rejected, cross-studio rejected');
+  const memberUpdate = mockRes();
+  await memberController.updateMember({
+    user: { id: ownerA.id, studioId: studioA.id, role: 'admin' },
+    params: { id: instructorAcceptedRes.body.id },
+    body: { assignedInstructorId: laterAdminA.id },
+  }, memberUpdate);
+  assert.strictEqual(memberUpdate.statusCode, 200);
+  assert.strictEqual(memberUpdate.body.assignedInstructorId, laterAdminA.id);
+  const crossUpdate = mockRes();
+  await memberController.updateMember({
+    user: { id: ownerA.id, studioId: studioA.id, role: 'admin' },
+    params: { id: instructorAcceptedRes.body.id },
+    body: { assignedInstructorId: ownerB.id },
+  }, crossUpdate);
+  assert.strictEqual(crossUpdate.statusCode, 404);
+  console.log('Case E OK: owner, instructor and staff admin accepted, cross-studio rejected');
 
   // --- Case F: owner delete rejected ---
   const reqDeleteOwner = { user: { id: ownerA.id, studioId: studioA.id, role: 'admin' }, params: { id: String(ownerA.id) } };

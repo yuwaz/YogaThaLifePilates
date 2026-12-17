@@ -27,6 +27,7 @@ const {
   Attendance,
   Notification,
   NotificationJob,
+  DeviceToken,
   StudioNotificationSettings,
 } = require('../models');
 const ensureNotificationTables = require('../ensureNotificationTables');
@@ -34,6 +35,7 @@ const ensureMemberLessonPackageExpiryAndDueDate = require('../ensureMemberLesson
 const notificationWorker = require('../services/notificationWorker');
 const notificationService = require('../services/notificationService');
 const packageNotificationService = require('../services/packageNotificationService');
+const pushDeliveryService = require('../services/pushDeliveryService');
 const { getStudioLocalDate } = require('../services/instructorFeeHistoryService');
 
 function parsePayload(n) {
@@ -64,6 +66,8 @@ async function run() {
   const studioA = await Studio.create({ name: 'Studio A', studioCode: 'studio-a', country: 'TR', currency: 'TRY', timezone: 'Europe/Istanbul' });
   const studioB = await Studio.create({ name: 'Studio B', studioCode: 'studio-b', country: 'TR', currency: 'TRY', timezone: 'Europe/Istanbul' });
   const adminA = await User.create({ username: 'adminA', password: 'h', role: 'admin', studioId: studioA.id });
+  const secondAdminA = await User.create({ username: 'adminA2', password: 'h', role: 'admin', studioId: studioA.id });
+  const adminB = await User.create({ username: 'adminB', password: 'h', role: 'admin', studioId: studioB.id });
   const instructorA = await User.create({ username: 'instA', password: 'h', role: 'instructor', studioId: studioA.id });
   const instructorB = await User.create({ username: 'instB', password: 'h', role: 'instructor', studioId: studioA.id });
   const salonA = await Salon.create({ name: 'Salon A', type: 'Yoga', studioId: studioA.id });
@@ -94,29 +98,67 @@ async function run() {
 
   // --- Phase 1: payment reminder day 3 (admin only) and day 7 (admin + member) ---
   {
-    const { member, account } = await makeMemberWithAccount('Member Pay1', '+905323310001', instructorA.id, 500);
-    // Assignment 3 days ago (on/after activation boundary).
-    await assignPackage(member.id, new Date(Date.parse(await studioDaysFromNow(studioA.id, -3) + 'T12:00:00Z')));
+    const members = [
+      await makeMemberWithAccount('Ayşe Yılmaz', '+905323310001', instructorA.id, 500),
+      await makeMemberWithAccount('Deniz Kaya', '+905323319999', instructorA.id, 600),
+    ];
+    const admins = [adminA, secondAdminA];
+    for (const admin of [...admins, adminB, instructorA]) {
+      await DeviceToken.create({ ownerType: 'staff', ownerId: admin.id, studioId: admin.studioId, token: `staff-${admin.id}`, platform: 'ios' });
+    }
+    for (const { member, account } of members) {
+      await DeviceToken.create({ ownerType: 'member', ownerId: account.id, token: `member-${account.id}`, platform: 'ios' });
+      await assignPackage(member.id, new Date(Date.parse(await studioDaysFromNow(studioA.id, -3) + 'T12:00:00Z')));
+    }
 
-    let result = await packageNotificationService.checkPaymentReminders({ studioId: studioA.id });
-    assert.strictEqual(result.enqueued, 1, 'day-3 admin reminder enqueued');
-    await processAll();
-    let notifs = await Notification.findAll({ where: { studioId: studioA.id, type: 'payment_overdue' } });
-    assert.ok(notifs.length > 0 && notifs.every((n) => n.recipientType === 'admin'), 'day 3: admin only');
-    assert.ok(!notifs.some((n) => n.recipientType === 'instructor'), 'no instructor payment alert');
+    for (const day of [3, 7]) {
+      if (day === 7) {
+        for (const { member } of members) {
+          const assignment = await MemberLessonPackage.findOne({ where: { memberId: member.id, studioId: studioA.id } });
+          await assignment.update({ assignedAt: new Date(Date.parse(await studioDaysFromNow(studioA.id, -7) + 'T12:00:00Z')) });
+        }
+      }
+      const result = await packageNotificationService.checkPaymentReminders({ studioId: studioA.id });
+      assert.strictEqual(result.enqueued, day === 3 ? 2 : 4, `day ${day}: expected jobs`);
+      assert.strictEqual((await packageNotificationService.checkPaymentReminders({ studioId: studioA.id })).enqueued, 0, 'repeat is deduplicated');
+      await processAll();
 
-    // Move to day 7.
-    const assignment = await MemberLessonPackage.findOne({ where: { memberId: member.id } });
-    await assignment.update({ assignedAt: new Date(Date.parse(await studioDaysFromNow(studioA.id, -7) + 'T12:00:00Z')) });
-    result = await packageNotificationService.checkPaymentReminders({ studioId: studioA.id });
-    assert.strictEqual(result.enqueued, 2, 'day-7 admin + member reminders enqueued');
-    await processAll();
-    notifs = await Notification.findAll({ where: { studioId: studioA.id, type: 'payment_overdue' } });
-    const day7 = notifs.filter((n) => parsePayload(n) && parsePayload(n).daysSince === 7);
-    const day7Types = new Set(day7.map((n) => n.recipientType));
-    assert.ok(day7Types.has('admin') && day7Types.has('member'), 'day 7: admin + member');
-    assert.ok(!day7Types.has('instructor'), 'day 7: no instructor');
-    console.log('Phase 1 OK: payment reminders day 3 (admin) and day 7 (admin+member)');
+      const notifs = await Notification.findAll({ where: { type: 'payment_overdue' } });
+      const todayNotifs = notifs.filter((n) => parsePayload(n).daysSince === day);
+      assert.strictEqual(todayNotifs.length, members.length * (admins.length + (day === 7 ? 1 : 0)));
+      for (const { member, account } of members) {
+        const memberNotifs = todayNotifs.filter((n) => parsePayload(n).memberId === member.id);
+        for (const admin of admins) {
+          const adminNotif = memberNotifs.find((n) => n.recipientType === 'admin' && n.recipientId === admin.id);
+          assert.ok(adminNotif, 'same-studio admin receives notification');
+          assert.strictEqual(adminNotif.studioId, studioA.id);
+          assert.strictEqual(adminNotif.body, `${member.name} adlı üyenin ödemesi paket atamasından ${day} gün sonra hala bekliyor.`);
+        }
+        const memberNotif = memberNotifs.find((n) => n.recipientType === 'member' && n.recipientId === account.id);
+        if (day === 7) {
+          assert.ok(memberNotif, 'member receives day-7 notification');
+          assert.strictEqual(memberNotif.body, 'Ödemeniz paket atamasından 7 gün sonra hala bekliyor.');
+        } else {
+          assert.strictEqual(memberNotif, undefined, 'member receives no day-3 notification');
+        }
+      }
+      assert.ok(todayNotifs.every((n) => n.studioId === studioA.id && n.recipientType !== 'instructor'), 'no cross-studio or instructor notification');
+
+      const pushes = [];
+      await pushDeliveryService.processDuePushDeliveries({
+        transport: { send: async (message) => { pushes.push(message); } },
+        now: new Date(Date.now() + 60000),
+      });
+      assert.strictEqual(pushes.length, todayNotifs.length, 'one push per inbox notification');
+      for (const n of todayNotifs) {
+        const push = pushes.find((message) => message.notificationId === n.id);
+        assert.ok(push, 'inbox notification has a push');
+        assert.strictEqual(push.token, `${n.recipientType === 'member' ? 'member' : 'staff'}-${n.recipientId}`);
+        assert.strictEqual(push.title, n.title);
+        assert.strictEqual(push.body, n.body);
+      }
+    }
+    console.log('Phase 1 OK: recipient-specific payment inbox and push content on days 3 and 7');
   }
 
   // --- Phase 2: one cycle per member; multiple packages no duplicate ---

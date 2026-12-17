@@ -1,38 +1,54 @@
 const jwt = require('jsonwebtoken');
-const { User } = require('../models');
+const { User, Studio } = require('../models');
+const { buildAuthPayload } = require('../utils/authToken');
+const { getStudioOwnerUserId, isStudioOwner } = require('../services/studioOwnerService');
 const JWT_SECRET = process.env.JWT_SECRET || 'supersecret';
 
 // Authenticate JWT token
-function authenticateToken(req, res, next) {
+async function authenticateToken(req, res, next) {
   const authHeader = req.headers['authorization'];
   const token = authHeader && authHeader.split(' ')[1];
   if (!token) return res.sendStatus(401);
-  jwt.verify(token, JWT_SECRET, (err, decoded) => {
-    if (err) return res.sendStatus(403);
-    // Defensive: ensure permissions, assignedSalonIds are arrays if present as JSON strings
-    let user = { ...decoded };
-    const hasExplicitStudioContext = Object.prototype.hasOwnProperty.call(user, 'studioId');
-    if (typeof user.permissions === 'string') {
-      try { user.permissions = JSON.parse(user.permissions); } catch { user.permissions = []; }
-    }
-    if (typeof user.assignedSalonIds === 'string') {
-      try { user.assignedSalonIds = JSON.parse(user.assignedSalonIds); } catch { user.assignedSalonIds = []; }
-    }
-
-    if (!hasExplicitStudioContext) {
-      // Temporary saas backward compatibility for legacy tokens.
-      user.studioId = 1;
-    } else if (!Number.isInteger(user.studioId) || user.studioId <= 0) {
-      return res.sendStatus(403);
-    }
-
-    req.user = user;
+  let decoded;
+  try {
+    decoded = jwt.verify(token, JWT_SECRET);
+  } catch (err) {
+    return res.sendStatus(403);
+  }
+  if (!decoded || !Number.isSafeInteger(decoded.id) || decoded.id <= 0
+    || !Number.isSafeInteger(decoded.studioId) || decoded.studioId <= 0) {
+    return res.sendStatus(403);
+  }
+  try {
+    const user = await User.findOne({
+      where: { id: decoded.id, studioId: decoded.studioId },
+      attributes: ['id', 'studioId', 'role', 'permissions', 'assignedSalonIds'],
+      include: [{ model: Studio, attributes: [], required: true }],
+    });
+    if (!user || !['admin', 'instructor'].includes(user.role)) return res.sendStatus(401);
+    req.user = buildAuthPayload(user);
     req.authContext = {
-      hasExplicitStudioContext,
-      studioIdSource: hasExplicitStudioContext ? 'token' : 'fallback_legacy_default',
+      hasExplicitStudioContext: true,
+      studioIdSource: 'token',
     };
-    next();
-  });
+    return next();
+  } catch (err) {
+    console.error('Staff authentication database error:', err);
+    return res.status(503).json({ error: 'AUTHENTICATION_UNAVAILABLE' });
+  }
+}
+
+async function requireStudioOwner(req, res, next) {
+  try {
+    const ownerUserId = await getStudioOwnerUserId(req.user.studioId);
+    if (!isStudioOwner(req.user, ownerUserId)) {
+      return res.status(403).json({ error: 'STUDIO_OWNER_REQUIRED' });
+    }
+    return next();
+  } catch (err) {
+    console.error('Studio owner verification error:', err);
+    return res.status(503).json({ error: 'AUTHORIZATION_UNAVAILABLE' });
+  }
 }
 
 // Role-based access
@@ -104,4 +120,4 @@ function authorizeActionPermission(required) {
   };
 }
 
-module.exports = { authenticateToken, authorizeRoles, authorizeInstructorSalon, authorizePagePermission, authorizeActionPermission };
+module.exports = { authenticateToken, requireStudioOwner, authorizeRoles, authorizeInstructorSalon, authorizePagePermission, authorizeActionPermission };

@@ -1,6 +1,6 @@
 const { Op } = require('sequelize');
 const { sequelize, User, UserFeeHistory, Studio } = require('../models');
-const { getStudioOwnerUserId } = require('./studioOwnerService');
+const { TEACHING_ROLES } = require('./attendanceInstructorService');
 
 // The ensure-script creates the table at bootstrap, but reports must keep working
 // in the pre-migration window (legacy current-fee behavior). Checked on each call:
@@ -42,15 +42,18 @@ async function getStudioLocalDate(studioId, atDate = new Date()) {
   return toLocalDateString(atDate, timeZone) || toLocalDateString(atDate, DEFAULT_TIMEZONE);
 }
 
-// Teaching-capable = role 'instructor' OR the Studio's stable owner admin (never later admins).
 async function isTeachingCapableUser(studioId, user) {
-  if (!user) return false;
-  if (user.role === 'instructor') return true;
-  if (user.role === 'admin') {
-    const ownerUserId = await getStudioOwnerUserId(studioId);
-    return ownerUserId !== null && ownerUserId === Number(user.id);
-  }
-  return false;
+  return Boolean(user && Number(user.studioId) === Number(studioId) && TEACHING_ROLES.includes(user.role));
+}
+
+async function ensureFeeBaselineIfMissing({ user, studioId }) {
+  if (!(await isTeachingCapableUser(studioId, user)) || !(await hasUserFeeHistoryTable())) return;
+  await sequelize.query(
+    `INSERT INTO UserFeeHistories (userId, studioId, groupSessionFee, individualSessionFee, effectiveFromDate, createdAt)
+     SELECT ?, ?, ?, ?, '1970-01-01', CURRENT_TIMESTAMP
+     WHERE NOT EXISTS (SELECT 1 FROM UserFeeHistories WHERE studioId = ? AND userId = ?)`,
+    { replacements: [user.id, studioId, Number(user.groupSessionFee || 0), Number(user.individualSessionFee || 0), studioId, user.id] }
+  );
 }
 
 // Records a fee history entry for a teaching-capable user when fees actually change.
@@ -186,6 +189,7 @@ async function buildFeeResolver({ studioId, instructorIds }) {
 module.exports = {
   getStudioLocalDate,
   isTeachingCapableUser,
+  ensureFeeBaselineIfMissing,
   recordFeeChangeIfNeeded,
   buildFeeResolver,
 };

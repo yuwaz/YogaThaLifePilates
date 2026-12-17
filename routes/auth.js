@@ -5,6 +5,7 @@ const bcrypt = require('bcrypt');
 const { Studio, User } = require('../models');
 const { authenticateToken } = require('../middleware/auth');
 const { buildAuthPayload, signAuthToken } = require('../utils/authToken');
+const { getStudioOwnerUserId, isStudioOwner } = require('../services/studioOwnerService');
 const {
   normalizeStudioCode,
   isValidStudioCode,
@@ -29,27 +30,29 @@ router.post('/login', async (req, res) => {
   try {
     // Log which database file is being used
     console.log('DB file:', require('path').resolve(__dirname, '../database.sqlite'));
-    let resolvedStudioCode = 'yogatha';
+    let studio;
+    let user;
     if (hasStudioCode) {
       if (typeof req.body.studioCode !== 'string') {
         return res.status(401).json({ error: 'Invalid credentials' });
       }
 
-      resolvedStudioCode = normalizeStudioCode(req.body.studioCode);
+      const resolvedStudioCode = normalizeStudioCode(req.body.studioCode);
       if (!isValidStudioCode(resolvedStudioCode)) {
         return res.status(401).json({ error: 'Invalid credentials' });
       }
+      studio = await Studio.findOne({ where: { studioCode: resolvedStudioCode } });
+      if (studio) user = await User.findOne({ where: { studioId: studio.id, username } });
     } else {
-      // Temporary saas compatibility: legacy YogaTha clients still omit studioCode.
+      const matches = await User.findAll({ where: { username }, limit: 2 });
+      if (matches.length !== 1) return res.status(401).json({ error: 'Invalid credentials' });
+      user = matches[0];
+      studio = await Studio.findByPk(user.studioId);
     }
 
-    const studio = await Studio.findOne({ where: { studioCode: resolvedStudioCode } });
-    if (!studio) {
+    if (!studio || !user || !['admin', 'instructor'].includes(user.role)) {
       return res.status(401).json({ error: 'Invalid credentials' });
     }
-
-    const user = await User.findOne({ where: { studioId: studio.id, username } });
-    if (!user) return res.status(401).json({ error: 'Invalid credentials' });
     const valid = await bcrypt.compare(password, user.password);
     if (!valid) return res.status(401).json({ error: 'Invalid credentials' });
 
@@ -71,12 +74,15 @@ router.post('/login', async (req, res) => {
 
 router.get('/me', authenticateToken, async (req, res) => {
   try {
-    const user = await User.findByPk(req.user.id, {
+    const user = await User.findOne({
+      where: { id: req.user.id, studioId: req.user.studioId },
       attributes: ['id', 'username', 'role', 'assignedSalonIds', 'permissions', 'studioId']
     });
     if (!user) return res.sendStatus(404);
-    res.json(user);
+    const ownerUserId = await getStudioOwnerUserId(req.user.studioId);
+    res.json({ ...user.get({ plain: true }), isStudioOwner: isStudioOwner(user, ownerUserId) });
   } catch (err) {
+    console.error('Auth me error:', err);
     res.status(500).json({ error: 'Server error' });
   }
 });
@@ -94,7 +100,7 @@ router.patch('/me/password', authenticateToken, async (req, res) => {
       return res.status(400).json({ error: 'newPassword must be at least 6 characters' });
     }
 
-    const user = await User.findByPk(req.user.id);
+    const user = await User.findOne({ where: { id: req.user.id, studioId: req.user.studioId } });
     if (!user) return res.sendStatus(404);
 
     const validOldPassword = await bcrypt.compare(oldPassword, user.password);

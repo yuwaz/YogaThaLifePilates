@@ -10,6 +10,7 @@ const {
   MemberAccount,
   MemberAccountMembership,
 } = require('../models');
+const { TEACHING_ROLES } = require('./attendanceInstructorService');
 
 const DEFAULT_QUIET_START = '21:00';
 const DEFAULT_QUIET_END = '09:00';
@@ -232,7 +233,7 @@ async function resolveInstructorRecipientForMember(studioId, memberId) {
   });
   if (!member || !member.assignedInstructorId) return null;
   const instructor = await User.findOne({
-    where: { id: member.assignedInstructorId, studioId, role: 'instructor' },
+    where: { id: member.assignedInstructorId, studioId, role: TEACHING_ROLES },
     attributes: ['id'],
   });
   return instructor ? Number(instructor.id) : null;

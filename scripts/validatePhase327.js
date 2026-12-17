@@ -332,10 +332,9 @@ async function run() {
       assert.strictEqual(response.body.studioId, activeStudio.id);
     });
 
-    await test('5) tenant legacy token still triggers subscription check unavailable', async () => {
+    await test('5) tenant token without studio context is rejected', async () => {
       const response = await requestJson(enabledServer.baseUrl, 'GET', '/tenant/protected', { token: tenantLegacyToken });
-      assert.strictEqual(response.status, 503);
-      assert.strictEqual(response.body.error, 'SUBSCRIPTION_CHECK_UNAVAILABLE');
+      assert.strictEqual(response.status, 403);
     });
 
     await test('6) tenant JWT is rejected from backoffice route', async () => {
@@ -863,8 +862,14 @@ async function run() {
     });
 
     await test('27) 503 contract remains unchanged', async () => {
-      const response = await requestJson(enabledServer.baseUrl, 'GET', '/tenant/protected', { token: tenantLegacyToken });
-      assert.strictEqual(response.status, 503);
+      const response = {
+        status(code) { this.statusCode = code; return this; },
+        json(body) { this.body = body; return this; },
+      };
+      await requireActiveSubscription({ user: { studioId: activeStudio.id } }, response, () => {
+        throw new Error('Subscription check must fail closed');
+      });
+      assert.strictEqual(response.statusCode, 503);
       assert.strictEqual(response.body.error, 'SUBSCRIPTION_CHECK_UNAVAILABLE');
       assert.strictEqual(response.body.code, 'SUBSCRIPTION_CHECK_UNAVAILABLE');
     });

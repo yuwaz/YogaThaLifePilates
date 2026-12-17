@@ -1,7 +1,57 @@
 const { Op } = require('sequelize');
-const { Member, MemberType, Reservation, Payment, LessonPackage, Salon, Equipment, Attendance, Expense, User, ManualCardUsage } = require('../models');
+const { Member, MemberType, Reservation, Payment, LessonPackage, Salon, Equipment, Attendance, Expense, User, ManualCardUsage, Studio } = require('../models');
 const { withStudioWhere, getAuthenticatedStudioId } = require('../middleware/tenantContext');
 const { buildFeeResolver } = require('../services/instructorFeeHistoryService');
+
+function calendarDateUtc(value) {
+  const timestamp = Date.parse(`${value}T00:00:00.000Z`);
+  if (!Number.isFinite(timestamp) || new Date(timestamp).toISOString().slice(0, 10) !== value) {
+    throw new Error('Invalid report date');
+  }
+  return timestamp;
+}
+
+function startOfLocalDate(value, formatter) {
+  const utcMidnight = calendarDateUtc(value);
+  const localParts = (time) => {
+    const parts = formatter.formatToParts(new Date(time));
+    const get = (type) => Number(parts.find((part) => part.type === type).value);
+    return { year: get('year'), month: get('month'), day: get('day'), hour: get('hour'), minute: get('minute'), second: get('second') };
+  };
+  const localDay = (parts) => parts.year * 10000 + parts.month * 100 + parts.day;
+  const targetDay = Number(value.replace(/-/g, ''));
+  const offsets = new Set();
+  for (let hours = -48; hours <= 48; hours += 6) {
+    const instant = utcMidnight + hours * 3600000;
+    const parts = localParts(instant);
+    const localAsUtc = new Date(0);
+    localAsUtc.setUTCFullYear(parts.year, parts.month - 1, parts.day);
+    localAsUtc.setUTCHours(parts.hour, parts.minute, parts.second, 0);
+    offsets.add(localAsUtc.getTime() - instant);
+  }
+  const midnights = [...offsets].map((offset) => utcMidnight - offset).filter((instant) => {
+    const parts = localParts(instant);
+    return localDay(parts) === targetDay && parts.hour === 0 && parts.minute === 0 && parts.second === 0;
+  });
+  if (midnights.length) return new Date(Math.min(...midnights));
+
+  // Some zones skip midnight (or an entire date); find the first existing instant.
+  let previous = utcMidnight - 48 * 3600000;
+  for (let instant = previous + 3600000; instant <= utcMidnight + 48 * 3600000; instant += 3600000) {
+    if (localDay(localParts(instant)) >= targetDay) {
+      let low = previous;
+      let high = instant;
+      while (high - low > 1) {
+        const middle = Math.floor((low + high) / 2);
+        if (localDay(localParts(middle)) >= targetDay) high = middle;
+        else low = middle;
+      }
+      return new Date(high);
+    }
+    previous = instant;
+  }
+  throw new Error('Unable to resolve report date in studio timezone');
+}
 
 exports.getReports = async (req, res) => {
   try {
@@ -10,6 +60,25 @@ exports.getReports = async (req, res) => {
     const dateFilter = {};
     if (startDate) dateFilter[Op.gte] = startDate;
     if (endDate) dateFilter[Op.lte] = endDate;
+    const timestampFilter = {};
+    if (startDate || endDate) {
+      const studio = await Studio.findByPk(studioId, { attributes: ['timezone'] });
+      if (!studio) return res.status(404).json({ error: 'Not found' });
+      const formatter = new Intl.DateTimeFormat('en-GB', {
+        timeZone: studio.timezone, year: 'numeric', month: '2-digit', day: '2-digit',
+        hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+      });
+      const isCalendarDate = (value) => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value);
+      if (startDate) timestampFilter[Op.gte] = isCalendarDate(startDate) ? startOfLocalDate(startDate, formatter) : startDate;
+      if (endDate) {
+        if (isCalendarDate(endDate)) {
+          const nextDate = new Date(calendarDateUtc(endDate) + 86400000);
+          timestampFilter[Op.lt] = startOfLocalDate(nextDate.toISOString().slice(0, 10), formatter);
+        } else {
+          timestampFilter[Op.lte] = endDate;
+        }
+      }
+    }
     // Salon filter (SQLite-safe)
     let salonIds = [];
     let members = [];
@@ -54,7 +123,7 @@ exports.getReports = async (req, res) => {
     const payments = await Payment.findAll({
       where: {
         studioId,
-        memberId: memberIds.length ? { [Op.in]: memberIds } : undefined,
+        memberId: { [Op.in]: memberIds },
         date: dateFilter
       }
     });
@@ -70,8 +139,8 @@ exports.getReports = async (req, res) => {
     let soldPackageCount = 0, soldLessonCount = 0, soldLessonHours = 0, packageBreakdown = [];
     // Build filter for MemberLessonPackage
     let packageWhere = {};
-    if (memberIds.length) packageWhere.memberId = { [Op.in]: memberIds };
-    if (startDate || endDate) packageWhere.assignedAt = dateFilter;
+    packageWhere.memberId = { [Op.in]: memberIds };
+    if (startDate || endDate) packageWhere.assignedAt = timestampFilter;
     packageWhere.studioId = studioId;
     const assignments = await MemberLessonPackage.findAll({ where: packageWhere });
     // Fetch all lesson packages for fallback price
@@ -124,8 +193,7 @@ exports.getReports = async (req, res) => {
     try {
       const cardBasedMemberTypes = memberTypes.filter(mt => mt.isCardBased === true);
       const cardBasedMemberTypeIds = cardBasedMemberTypes.map(mt => mt.id);
-      let attendanceWhere = { date: dateFilter, studioId };
-      if (memberIds.length) attendanceWhere.memberId = { [Op.in]: memberIds };
+      let attendanceWhere = { date: timestampFilter, studioId, kind: 'completed', memberId: { [Op.in]: memberIds } };
       const attendances = await Attendance.findAll({ where: attendanceWhere });
       totalAttendanceCount = attendances.length;
       // Instructor breakdown by the instructor who actually taught (attendance.instructorId).
@@ -238,6 +306,7 @@ exports.getReports = async (req, res) => {
       const sessionAttendances = await Attendance.findAll({
         where: {
           studioId,
+          kind: 'completed',
           reservationId: { [Op.not]: null },
           instructorId: { [Op.not]: null },
         },
@@ -418,12 +487,12 @@ exports.getReports = async (req, res) => {
     const reservationWhere = {
       studioId,
       date: dateFilter,
-      salonId: salonIds.length ? { [Op.in]: salonIds } : undefined
+      salonId: { [Op.in]: salonIds }
     };
     const reservations = await Reservation.findAll({ where: reservationWhere });
     const occupiedSlots = reservations.length;
     // Equipment count for salons
-    const equipments = await Equipment.findAll({ where: { studioId, salonId: salonIds.length ? { [Op.in]: salonIds } : undefined } });
+    const equipments = await Equipment.findAll({ where: { studioId, salonId: { [Op.in]: salonIds } } });
     const equipmentCount = equipments.length;
     // Slot calculation
     const slotCountPerDay = equipmentCount * 15; // 07:00-21:00

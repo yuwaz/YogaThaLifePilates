@@ -40,10 +40,10 @@ async function buildMemberInstructorAdminNotifications({ studioId, memberId, typ
     notifications.push({ recipientType: 'member', recipientId: memberAccountId, type, title, body, payload });
   }
   const instructorId = await resolveInstructorRecipientForMember(studioId, memberId);
-  if (instructorId) {
+  const adminIds = await resolveAdminRecipients(studioId);
+  if (instructorId && !adminIds.includes(instructorId)) {
     notifications.push({ recipientType: 'instructor', recipientId: instructorId, type, title, body: effectiveStaffBody, payload });
   }
-  const adminIds = await resolveAdminRecipients(studioId);
   for (const adminId of adminIds) {
     notifications.push({ recipientType: 'admin', recipientId: adminId, type, title, body: effectiveStaffBody, payload });
   }
@@ -178,7 +178,7 @@ async function checkPaymentReminders({ studioId, now = new Date() } = {}) {
   // Active members with outstanding debt.
   const members = await Member.findAll({
     where: { studioId, isActive: true, deletedAt: null, totalDebt: { [Op.gt]: 0 } },
-    attributes: ['id', 'totalDebt'],
+    attributes: ['id', 'name', 'totalDebt'],
   });
 
   let enqueued = 0;
@@ -203,13 +203,14 @@ async function checkPaymentReminders({ studioId, now = new Date() } = {}) {
     const type = 'payment_overdue';
     const title = 'Ödeme Hatırlatması';
     const body = `Ödemeniz paket atamasından ${daysSince} gün sonra hala bekliyor.`;
+    const adminBody = `${member.name} adlı üyenin ödemesi paket atamasından ${daysSince} gün sonra hala bekliyor.`;
     const payload = { memberId: member.id, cycleAssignmentId: latestAssignment.id, daysSince, totalDebt: Number(member.totalDebt) };
 
     // Day 3 and 7: admins. Never instructors.
     if (isAdminDay) {
       const adminIds = await resolveAdminRecipients(studioId);
       const adminNotifications = adminIds.map((adminId) => ({
-        recipientType: 'admin', recipientId: adminId, type, title, body, payload,
+        recipientType: 'admin', recipientId: adminId, type, title, body: adminBody, payload,
       }));
       if (adminNotifications.length > 0) {
         const { created } = await enqueueNotification({
@@ -256,7 +257,7 @@ async function checkMemberInactivity({ studioId, now = new Date() } = {}) {
   let enqueued = 0;
   for (const member of members) {
     const lastAttendance = await Attendance.findOne({
-      where: { memberId: member.id, studioId },
+      where: { memberId: member.id, studioId, kind: 'completed' },
       order: [['date', 'DESC']],
       attributes: ['date'],
     });
@@ -273,7 +274,8 @@ async function checkMemberInactivity({ studioId, now = new Date() } = {}) {
     const inactivityBody = `${member.name} adlı üye ${inactivityDays} gündür derse katılmadı.`;
     const notifications = [];
     const instructorId = await resolveInstructorRecipientForMember(studioId, member.id);
-    if (instructorId) {
+    const adminIds = await resolveAdminRecipients(studioId);
+    if (instructorId && !adminIds.includes(instructorId)) {
       notifications.push({
         recipientType: 'instructor', recipientId: instructorId,
         type: 'member_inactive', title: 'Üye İnaktif',
@@ -281,7 +283,6 @@ async function checkMemberInactivity({ studioId, now = new Date() } = {}) {
         payload: { memberId: member.id, memberName: member.name, daysInactive },
       });
     }
-    const adminIds = await resolveAdminRecipients(studioId);
     for (const adminId of adminIds) {
       notifications.push({
         recipientType: 'admin', recipientId: adminId,

@@ -20,14 +20,20 @@ function normalizeAuthArray(value) {
 }
 
 function normalizeStudioId(value) {
-  const parsed = Number(value);
-  if (Number.isInteger(parsed) && parsed > 0) {
+  const parsed = typeof value === 'number'
+    ? value
+    : typeof value === 'string' && /^[1-9]\d*$/.test(value) ? Number(value) : NaN;
+  if (Number.isSafeInteger(parsed) && parsed > 0) {
     return parsed;
   }
-  return 1;
+  throw new Error('A valid studioId is required to issue a staff token');
 }
 
 function buildAuthPayload(userLike) {
+  if (!userLike || !Number.isSafeInteger(userLike.id) || userLike.id <= 0
+    || !['admin', 'instructor'].includes(userLike.role)) {
+    throw new Error('A valid staff identity is required to issue a token');
+  }
   const assignedSalonIds = normalizeAuthArray(userLike && userLike.assignedSalonIds);
   const permissions = normalizeAuthArray(userLike && userLike.permissions);
   const studioId = normalizeStudioId(userLike && userLike.studioId);

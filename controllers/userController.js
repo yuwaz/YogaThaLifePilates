@@ -2,14 +2,30 @@ const { User, Salon } = require('../models');
 const bcrypt = require('bcrypt');
 const { Op } = require('sequelize');
 const { withStudioWhere, getAuthenticatedStudioId } = require('../middleware/tenantContext');
-const { getStudioOwnerUserId } = require('../services/studioOwnerService');
-const { recordFeeChangeIfNeeded } = require('../services/instructorFeeHistoryService');
+const { getStudioOwnerUserId, isStudioOwner } = require('../services/studioOwnerService');
+const { recordFeeChangeIfNeeded, ensureFeeBaselineIfMissing } = require('../services/instructorFeeHistoryService');
+const { TEACHING_ROLES } = require('../services/attendanceInstructorService');
 
 function toSafeUserPayload(user) {
   const payload = user && typeof user.get === 'function' ? user.get({ plain: true }) : user;
   if (!payload || typeof payload !== 'object') return payload;
   const { password, ...safePayload } = payload;
   return safePayload;
+}
+
+async function getOwnerForRequest(req) {
+  try {
+    const studioId = getAuthenticatedStudioId(req);
+    const ownerUserId = await getStudioOwnerUserId(studioId);
+    const owner = ownerUserId && await User.findOne({
+      where: { id: ownerUserId, studioId, role: 'admin' },
+      attributes: ['id'],
+    });
+    return { ownerUserId, verifiedOwnerUserId: owner ? owner.id : null };
+  } catch (err) {
+    console.error('Studio owner verification error:', err);
+    throw Object.assign(new Error('AUTHORIZATION_UNAVAILABLE'), { status: 503 });
+  }
 }
 
 async function validateAssignedSalonIdsInStudio(req, assignedSalonIds) {
@@ -60,6 +76,12 @@ exports.createUser = async (req, res) => {
     }
     if (typeof username !== 'string' || typeof password !== 'string' || typeof role !== 'string') {
       return res.status(400).json({ error: 'Invalid field types' });
+    }
+    if (role === 'admin') {
+      const { verifiedOwnerUserId } = await getOwnerForRequest(req);
+      if (!isStudioOwner(req.user, verifiedOwnerUserId)) {
+        return res.status(403).json({ error: 'STUDIO_OWNER_REQUIRED' });
+      }
     }
     if (groupSessionFee !== undefined && (isNaN(Number(groupSessionFee)) || Number(groupSessionFee) < 0)) {
       return res.status(400).json({ error: 'groupSessionFee must be a non-negative number' });
@@ -124,34 +146,38 @@ exports.createUser = async (req, res) => {
 };
 
 exports.getUsers = async (req, res) => {
-  const users = await User.findAll({
-    where: withStudioWhere(req, {}),
-    attributes: { exclude: ['password'] },
-  });
-  res.json(users);
+  try {
+    const users = await User.findAll({
+      where: withStudioWhere(req, {}),
+      attributes: { exclude: ['password'] },
+    });
+    const ownerUserId = await getStudioOwnerUserId(getAuthenticatedStudioId(req));
+    res.json(users.map((user) => ({
+      ...toSafeUserPayload(user),
+      isStudioOwner: isStudioOwner(user, ownerUserId),
+    })));
+  } catch (err) {
+    console.error('User list error:', err);
+    res.status(err.status || 500).json({ error: 'Server error' });
+  }
 };
 
 exports.getInstructors = async (req, res) => {
-  const studioId = getAuthenticatedStudioId(req);
-  const attributes = ['id', 'username', 'role', 'assignedSalonIds', 'permissions', 'groupSessionFee', 'individualSessionFee'];
-  const instructors = await User.findAll({
-    where: withStudioWhere(req, { role: 'instructor' }),
-    attributes,
-  });
-
-  // The Studio owner admin is also teaching-capable; keep their real role: 'admin' (never lie about role).
-  const ownerUserId = await getStudioOwnerUserId(studioId);
-  if (ownerUserId) {
-    const owner = await User.findOne({
-      where: withStudioWhere(req, { id: ownerUserId, role: 'admin' }),
+  try {
+    const attributes = ['id', 'username', 'role', 'assignedSalonIds', 'permissions', 'groupSessionFee', 'individualSessionFee'];
+    const instructors = await User.findAll({
+      where: withStudioWhere(req, { role: TEACHING_ROLES }),
       attributes,
     });
-    if (owner) {
-      instructors.push(owner);
-    }
+    const ownerUserId = await getStudioOwnerUserId(getAuthenticatedStudioId(req));
+    res.json(instructors.map((user) => ({
+      ...toSafeUserPayload(user),
+      isStudioOwner: isStudioOwner(user, ownerUserId),
+    })));
+  } catch (err) {
+    console.error('Instructor list error:', err);
+    res.status(err.status || 500).json({ error: 'Server error' });
   }
-
-  res.json(instructors);
 };
 
 exports.getUser = async (req, res) => {
@@ -180,6 +206,10 @@ exports.resetInstructorPassword = async (req, res) => {
       where: withStudioWhere(req, { id: req.params.id, role: 'instructor' }),
     });
     if (!instructor) return res.sendStatus(404);
+    const { ownerUserId, verifiedOwnerUserId } = await getOwnerForRequest(req);
+    if (ownerUserId === instructor.id && !isStudioOwner(req.user, verifiedOwnerUserId)) {
+      return res.status(403).json({ error: 'STUDIO_OWNER_REQUIRED' });
+    }
 
     instructor.password = await bcrypt.hash(newPassword, 10);
     await instructor.save({ fields: ['password'] });
@@ -194,9 +224,16 @@ exports.updateUser = async (req, res) => {
     const { username, password, newPassword, role, assignedSalonIds, permissions, groupSessionFee, individualSessionFee } = req.body;
     const user = await User.findOne({ where: withStudioWhere(req, { id: req.params.id }) });
     if (!user) return res.sendStatus(404);
-    const ownerUserId = await getStudioOwnerUserId(getAuthenticatedStudioId(req));
+    const { ownerUserId, verifiedOwnerUserId } = await getOwnerForRequest(req);
+    const actorIsOwner = isStudioOwner(req.user, verifiedOwnerUserId);
+    if (!actorIsOwner && (ownerUserId === user.id || (!verifiedOwnerUserId && user.role === 'admin'))) {
+      return res.status(403).json({ error: 'STUDIO_OWNER_REQUIRED' });
+    }
     if (ownerUserId === user.id && role && role !== 'admin') {
       return res.status(400).json({ error: 'Studio owner role cannot be changed' });
+    }
+    if (role && role !== user.role && (role === 'admin' || user.role === 'admin') && !actorIsOwner) {
+      return res.status(403).json({ error: 'STUDIO_OWNER_REQUIRED' });
     }
     if (username && typeof username !== 'string') return res.status(400).json({ error: 'Invalid username type' });
     if (role && typeof role !== 'string') return res.status(400).json({ error: 'Invalid role type' });
@@ -243,6 +280,9 @@ exports.updateUser = async (req, res) => {
       }
     }
 
+    if ((user.role === 'admin' || role === 'admin') && (groupSessionFee !== undefined || individualSessionFee !== undefined)) {
+      await ensureFeeBaselineIfMissing({ user, studioId: getAuthenticatedStudioId(req) });
+    }
     if (username) user.username = username;
     if (role) user.role = role;
     if (assignedSalonIds) user.assignedSalonIds = assignedSalonIds;
@@ -266,17 +306,28 @@ exports.updateUser = async (req, res) => {
 };
 
 exports.deleteUser = async (req, res) => {
-  const user = await User.findOne({ where: withStudioWhere(req, { id: req.params.id }) });
-  if (!user) return res.sendStatus(404);
-  const ownerUserId = await getStudioOwnerUserId(getAuthenticatedStudioId(req));
-  if (ownerUserId === user.id) {
-    return res.status(400).json({ error: 'Studio owner cannot be deleted' });
+  try {
+    const user = await User.findOne({ where: withStudioWhere(req, { id: req.params.id }) });
+    if (!user) return res.sendStatus(404);
+    const { ownerUserId, verifiedOwnerUserId } = await getOwnerForRequest(req);
+    if (ownerUserId === user.id) {
+      return res.status(400).json({ error: 'Studio owner cannot be deleted' });
+    }
+    if (!isStudioOwner(req.user, verifiedOwnerUserId)) {
+      if (user.role === 'admin') return res.status(403).json({ error: 'STUDIO_OWNER_REQUIRED' });
+      const deleted = await User.destroy({ where: withStudioWhere(req, { id: user.id, role: 'instructor' }) });
+      if (deleted !== 1) return res.status(403).json({ error: 'STUDIO_OWNER_REQUIRED' });
+    } else {
+      await user.destroy();
+    }
+    return res.sendStatus(204);
+  } catch (err) {
+    if (err.status !== 503) console.error('User deletion error:', err);
+    return res.status(err.status || 500).json({ error: err.status ? err.message : 'Server error' });
   }
-  await user.destroy();
-  res.sendStatus(204);
 };
 
-// PATCH /settings/users/:id/fees — fee-only update for teaching-capable Users (instructor or the Studio owner).
+// PATCH /settings/users/:id/fees — fee-only update for teaching-capable users.
 exports.updateUserFees = async (req, res) => {
   try {
     const { groupSessionFee, individualSessionFee } = req.body;
@@ -293,13 +344,17 @@ exports.updateUserFees = async (req, res) => {
     const studioId = getAuthenticatedStudioId(req);
     const user = await User.findOne({ where: withStudioWhere(req, { id: req.params.id }) });
     if (!user) return res.sendStatus(404);
+    const { ownerUserId, verifiedOwnerUserId } = await getOwnerForRequest(req);
+    if (!isStudioOwner(req.user, verifiedOwnerUserId)
+      && (ownerUserId === user.id || (!verifiedOwnerUserId && user.role === 'admin'))) {
+      return res.status(403).json({ error: 'STUDIO_OWNER_REQUIRED' });
+    }
 
-    const ownerUserId = await getStudioOwnerUserId(studioId);
-    const isTeachingCapable = user.role === 'instructor' || (ownerUserId !== null && ownerUserId === user.id);
-    if (!isTeachingCapable) {
+    if (!TEACHING_ROLES.includes(user.role)) {
       return res.sendStatus(404);
     }
 
+    if (user.role === 'admin') await ensureFeeBaselineIfMissing({ user, studioId });
     user.groupSessionFee = Number(groupSessionFee);
     user.individualSessionFee = Number(individualSessionFee);
     await user.save({ fields: ['groupSessionFee', 'individualSessionFee'] });
