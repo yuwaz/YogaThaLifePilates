@@ -43,20 +43,6 @@ async function ensureStudioOnboardingColumns() {
     addedOnboardingStep = true;
   }
 
-  const [completedNullRows] = await sequelize.query('SELECT COUNT(*) AS count FROM Studios WHERE onboardingCompleted IS NULL;');
-  const backfilledCompletedNullCount = Number(completedNullRows?.[0]?.count || 0);
-  if (backfilledCompletedNullCount > 0) {
-    await sequelize.query('UPDATE Studios SET onboardingCompleted = 0 WHERE onboardingCompleted IS NULL;');
-    console.log(`[DB MIGRATION] Backfilled ${backfilledCompletedNullCount} Studios rows with onboardingCompleted=0`);
-  }
-
-  const [stepNullRows] = await sequelize.query("SELECT COUNT(*) AS count FROM Studios WHERE onboardingStep IS NULL OR TRIM(onboardingStep) = ''; ");
-  const backfilledStepNullCount = Number(stepNullRows?.[0]?.count || 0);
-  if (backfilledStepNullCount > 0) {
-    await sequelize.query("UPDATE Studios SET onboardingStep = 'studio' WHERE onboardingStep IS NULL OR TRIM(onboardingStep) = '';");
-    console.log(`[DB MIGRATION] Backfilled ${backfilledStepNullCount} Studios rows with onboardingStep='studio'`);
-  }
-
   const [studioOneRows] = await sequelize.query('SELECT id, onboardingCompleted, onboardingStep FROM Studios WHERE id = ? LIMIT 1;', {
     replacements: [1],
   });
@@ -64,16 +50,30 @@ async function ensureStudioOnboardingColumns() {
   let seededStudioOneCompleted = false;
   if (Array.isArray(studioOneRows) && studioOneRows.length > 0) {
     const studioOne = studioOneRows[0];
-    const completedIsNull = studioOne.onboardingCompleted === null || typeof studioOne.onboardingCompleted === 'undefined';
-    const stepIsNull = studioOne.onboardingStep === null || typeof studioOne.onboardingStep === 'undefined' || String(studioOne.onboardingStep).trim() === '';
+    const completedIsNull = addedOnboardingCompleted || studioOne.onboardingCompleted == null;
+    const stepIsNull = addedOnboardingStep || studioOne.onboardingStep == null || String(studioOne.onboardingStep).trim() === '';
 
-    if (addedOnboardingCompleted || addedOnboardingStep || completedIsNull || stepIsNull) {
+    if (completedIsNull && stepIsNull) {
       await sequelize.query("UPDATE Studios SET onboardingCompleted = 1, onboardingStep = 'completed' WHERE id = ?;", {
         replacements: [1],
       });
       seededStudioOneCompleted = true;
       console.log("[DB MIGRATION] Seeded Studio id=1 onboarding state to completed");
     }
+  }
+
+  const [completedNullRows] = await sequelize.query('SELECT COUNT(*) AS count FROM Studios WHERE onboardingCompleted IS NULL;');
+  const backfilledCompletedNullCount = Number(completedNullRows?.[0]?.count || 0);
+  if (addedOnboardingCompleted || backfilledCompletedNullCount > 0) {
+    const where = addedOnboardingCompleted ? '' : ' WHERE onboardingCompleted IS NULL';
+    await sequelize.query(`UPDATE Studios SET onboardingCompleted = CASE WHEN onboardingStep = 'completed' THEN 1 ELSE 0 END${where};`);
+  }
+
+  const [stepNullRows] = await sequelize.query("SELECT COUNT(*) AS count FROM Studios WHERE onboardingStep IS NULL OR TRIM(onboardingStep) = ''; ");
+  const backfilledStepNullCount = Number(stepNullRows?.[0]?.count || 0);
+  if (addedOnboardingStep || backfilledStepNullCount > 0) {
+    const where = addedOnboardingStep ? '' : " WHERE onboardingStep IS NULL OR TRIM(onboardingStep) = ''";
+    await sequelize.query(`UPDATE Studios SET onboardingStep = CASE WHEN onboardingCompleted = 1 THEN 'completed' ELSE 'studio' END${where};`);
   }
 
   return {

@@ -33,6 +33,10 @@ exports.registerStudio = async (req, res) => {
   const adminUsername = req.body.adminUsername.trim();
   const adminPassword = req.body.adminPassword;
 
+  if (adminPassword.length < 6) {
+    return res.status(400).json({ error: 'adminPassword must be at least 6 characters' });
+  }
+
   const phone = typeof req.body.phone === 'string' && req.body.phone.trim() !== ''
     ? req.body.phone.trim()
     : null;

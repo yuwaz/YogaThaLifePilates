@@ -1,4 +1,4 @@
-const { Studio } = require('../models');
+const { sequelize, Studio } = require('../models');
 const {
   isSupportedOnboardingStep,
   getNextOnboardingStep,
@@ -25,13 +25,13 @@ function toOnboardingResponse(studio) {
   };
 }
 
-async function getScopedStudio(req) {
+async function getScopedStudio(req, transaction) {
   const studioId = req.user && req.user.studioId;
   if (!Number.isInteger(studioId) || studioId <= 0) {
     return null;
   }
 
-  const studio = await Studio.findOne({ where: { id: studioId } });
+  const studio = await Studio.findOne({ where: { id: studioId }, transaction });
   return studio;
 }
 
@@ -55,9 +55,6 @@ exports.updateStudioOnboarding = async (req, res) => {
       return res.status(400).json({ error: 'Invalid field types' });
     }
 
-    const studio = await getScopedStudio(req);
-    if (!studio) return res.status(404).json({ error: 'Not found' });
-
     const hasStep = req.body && Object.prototype.hasOwnProperty.call(req.body, 'onboardingStep');
     if (!hasStep) {
       return res.status(400).json({ error: 'Missing required fields' });
@@ -72,43 +69,73 @@ exports.updateStudioOnboarding = async (req, res) => {
       return res.status(400).json({ error: 'Invalid field types' });
     }
 
-    const currentStep = studio.onboardingStep;
-    if (!isSupportedOnboardingStep(currentStep)) {
-      return res.status(500).json({ error: 'Server error' });
-    }
+    const result = await sequelize.transaction({ type: 'IMMEDIATE' }, async (transaction) => {
+      const studio = await getScopedStudio(req, transaction);
+      if (!studio) return { status: 404, body: { error: 'Not found' } };
 
-    const isCurrentCompleted = currentStep === 'completed' || Boolean(studio.onboardingCompleted);
-    if (isCurrentCompleted) {
-      if (requestedStep !== 'completed') {
-        return res.status(400).json({ error: 'Invalid field types' });
-      }
-    } else if (requestedStep !== currentStep) {
-      const nextStep = getNextOnboardingStep(currentStep);
-      if (requestedStep !== nextStep) {
-        return res.status(400).json({ error: 'Invalid field types' });
+      const currentStep = studio.onboardingStep;
+      if (!isSupportedOnboardingStep(currentStep)) {
+        return { status: 500, body: { error: 'Server error' } };
       }
 
-      const requirementResult = await validateOnboardingTransitionRequirements({
-        studioId: studio.id,
-        currentStep,
-        requestedStep,
-      });
+      const isCurrentCompleted = currentStep === 'completed' || Boolean(studio.onboardingCompleted);
+      if (isCurrentCompleted) {
+        if (requestedStep !== 'completed') {
+          return { status: 400, body: { error: 'Invalid field types' } };
+        }
+      } else if (requestedStep !== currentStep) {
+        const nextStep = getNextOnboardingStep(currentStep);
+        if (requestedStep !== nextStep) {
+          return { status: 400, body: { error: 'Invalid field types' } };
+        }
 
-      if (!requirementResult.ok) {
-        return res.status(400).json({
-          error: 'Onboarding requirement not met',
-          requiredStep: requirementResult.requiredStep,
-          missingRequirement: requirementResult.missingRequirement,
+        const requirementResult = await validateOnboardingTransitionRequirements({
+          studioId: studio.id,
+          currentStep,
+          requestedStep,
+          transaction,
         });
+
+        if (!requirementResult.ok) {
+          return {
+            status: 400,
+            body: {
+              error: 'Onboarding requirement not met',
+              requiredStep: requirementResult.requiredStep,
+              missingRequirement: requirementResult.missingRequirement,
+            },
+          };
+        }
       }
-    }
 
-    studio.onboardingStep = requestedStep;
-    studio.onboardingCompleted = requestedStep === 'completed';
-    await studio.save();
+      const completed = requestedStep === 'completed';
+      if (currentStep === requestedStep && studio.onboardingCompleted === completed) {
+        return { status: 200, body: toOnboardingResponse(studio) };
+      }
 
-    return res.json(toOnboardingResponse(studio));
+      const [updated] = await Studio.update({
+        onboardingStep: requestedStep,
+        onboardingCompleted: completed,
+      }, {
+        where: {
+          id: studio.id,
+          onboardingStep: currentStep,
+          onboardingCompleted: studio.onboardingCompleted,
+        },
+        transaction,
+      });
+      if (updated !== 1) {
+        throw new Error('Onboarding state changed during transition');
+      }
+
+      return {
+        status: 200,
+        body: toOnboardingResponse({ id: studio.id, onboardingStep: requestedStep, onboardingCompleted: completed }),
+      };
+    });
+    return res.status(result.status).json(result.body);
   } catch (err) {
+    console.error('Onboarding update error:', err);
     return res.status(500).json({ error: 'Server error' });
   }
 };

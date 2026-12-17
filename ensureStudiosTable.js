@@ -64,18 +64,6 @@ async function ensureStudiosTable() {
   await sequelize.query(
     "UPDATE Studios SET operationalStatus = 'active' WHERE operationalStatus IS NULL OR TRIM(operationalStatus) = ''"
   );
-  if (await columnExists('Studios', 'onboardingCompleted')) {
-    await sequelize.query(
-      'UPDATE Studios SET onboardingCompleted = 0 WHERE onboardingCompleted IS NULL'
-    );
-  }
-
-  if (await columnExists('Studios', 'onboardingStep')) {
-    await sequelize.query(
-      "UPDATE Studios SET onboardingStep = 'studio' WHERE onboardingStep IS NULL OR TRIM(onboardingStep) = ''"
-    );
-  }
-
   const [existingStudios] = await sequelize.query(
     'SELECT id FROM Studios WHERE id = ? LIMIT 1',
     { replacements: [1] }

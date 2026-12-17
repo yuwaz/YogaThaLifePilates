@@ -23,6 +23,7 @@ const notificationsSettingsRoutes = require('./routes/settings/notifications');
 const expensesRoutes = require('./routes/settings/expenses');
 const manualCardUsagesRoutes = require('./routes/settings/manual-card-usages');
 const studioOnboardingRoutes = require('./routes/settings/studio-onboarding');
+const studioSetupProgressRoutes = require('./routes/settings/studio-setup-progress');
 const subscriptionRoutes = require('./routes/subscription');
 const subscriptionSettingsRoutes = require('./routes/settings/subscription');
 const backofficeAuthRoutes = require('./routes/backoffice/auth');
@@ -64,6 +65,7 @@ app.use('/settings/attendances', attendancesRoutes);
 app.use('/settings/expenses', expensesRoutes);
 app.use('/settings/manual-card-usages', manualCardUsagesRoutes);
 app.use('/settings/studio/onboarding', studioOnboardingRoutes);
+app.use('/settings/studio/setup-progress', studioSetupProgressRoutes);
 app.use('/subscription', subscriptionRoutes);
 app.use('/settings/subscription', subscriptionSettingsRoutes);
 
